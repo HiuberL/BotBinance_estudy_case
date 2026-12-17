@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cryptobot_pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: admin_bot
+      POSTGRES_PASSWORD: bot_password_2026
+      POSTGRES_DB: cryptobot_db
+    ports:
+      - "5433:5432"   # Puerto 5433 en tu PC para no chocar con otros PostgreSQL
+    volumes:
+      - cryptobot_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin_bot -d cryptobot_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  cryptobot_pg_data: null

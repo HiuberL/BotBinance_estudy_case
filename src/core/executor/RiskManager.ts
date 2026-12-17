@@ -1,0 +1,159 @@
+import { PrismaClient } from '@prisma/client';
+import Decimal from 'decimal.js';
+import { marketData } from '../market/MarketData';
+import { ContextoBot } from '../types';
+
+const prisma = new PrismaClient();
+
+export interface DecisionRiesgo {
+  permitido: boolean;
+  motivo: string;
+  activarCircuitBreaker?: boolean;
+}
+
+export class RiskManager {
+  /**
+   * Evalúa si el mercado general (BTC) sufrió una caída brusca en la última hora.
+   * Si BTC cae >= circuitBreakerPct (ej. -5%), congela el bot para no comprar ni malvender en pánico.
+   */
+  async verificarCircuitBreakerBTC(bot: ContextoBot): Promise<DecisionRiesgo> {
+    try {
+      const velasBTC = await marketData.obtenerVelas('BTCUSDT', '1h', 3);
+      if (velasBTC.length < 2) {
+        return { permitido: true, motivo: 'Sin datos suficientes de BTC para Circuit Breaker' };
+      }
+
+      const velaAnterior = velasBTC[velasBTC.length - 2];
+      const velaActual = velasBTC[velasBTC.length - 1];
+
+      const cambioPct = new Decimal(velaActual.close)
+        .minus(velaAnterior.open)
+        .div(velaAnterior.open)
+        .mul(100);
+
+      if (cambioPct.lte(-Math.abs(bot.circuitBreakerPct))) {
+        return {
+          permitido: false,
+          activarCircuitBreaker: true,
+          motivo: `Circuit Breaker: BTC cayó ${cambioPct.toFixed(2)}% (límite -${bot.circuitBreakerPct}%)`,
+        };
+      }
+
+      return { permitido: true, motivo: `BTC estable (${cambioPct.toFixed(2)}%)` };
+    } catch {
+      return { permitido: true, motivo: 'Error consultando BTC; se mantiene estado actual' };
+    }
+  }
+
+  /**
+   * Verifica si las operaciones cerradas de hoy alcanzaron el límite de pérdida diaria (Drawdown).
+   */
+  async verificarDrawdownDiario(bot: ContextoBot): Promise<DecisionRiesgo> {
+    const inicioDia = new Date();
+    inicioDia.setUTCHours(0, 0, 0, 0);
+
+    const ordenesVentaHoy = await prisma.botOrden.findMany({
+      where: {
+        bot_id: bot.id,
+        modo: bot.modo,
+        lado: 'SELL',
+        estado: 'EJECUTADA',
+        creado_en: { gte: inicioDia },
+      },
+      select: { pnl_realizado: true },
+    });
+
+    const pnlHoy = ordenesVentaHoy.reduce(
+      (acc, o) => acc.plus(new Decimal(o.pnl_realizado?.toString() ?? '0')),
+      new Decimal(0)
+    );
+
+    const limitePerdidaUsd = new Decimal(bot.capitalAsignado)
+      .mul(bot.maxPerdidaDiariaPct)
+      .div(100)
+      .neg();
+
+    if (pnlHoy.lte(limitePerdidaUsd)) {
+      return {
+        permitido: false,
+        motivo: `Drawdown diario alcanzado: $${pnlHoy.toFixed(2)} (límite $${limitePerdidaUsd.toFixed(2)})`,
+      };
+    }
+
+    return { permitido: true, motivo: `PnL hoy: $${pnlHoy.toFixed(2)}` };
+  }
+
+  /**
+   * Validación completa antes de permitir una nueva COMPRA (BUY)
+   */
+  async puedeAbrirPosicion(
+    bot: ContextoBot,
+    posicionesAbiertasCount: number
+  ): Promise<DecisionRiesgo> {
+    if (bot.estado !== 'ACTIVO') {
+      return { permitido: false, motivo: `Bot en estado ${bot.estado}` };
+    }
+
+    if (posicionesAbiertasCount >= bot.maxPosiciones) {
+      return {
+        permitido: false,
+        motivo: `Cupo máximo alcanzado (${posicionesAbiertasCount}/${bot.maxPosiciones})`,
+      };
+    }
+
+    const cb = await this.verificarCircuitBreakerBTC(bot);
+    if (!cb.permitido) return cb;
+
+    const dd = await this.verificarDrawdownDiario(bot);
+    if (!dd.permitido) return dd;
+
+    return { permitido: true, motivo: 'Todas las reglas de riesgo aprobadas' };
+  }
+
+  /**
+   * Evalúa si una posición abierta debe venderse por Take Profit (Trailing Stop) o Stop-Loss.
+   * No vende por pánico si el mercado tuvo una mecha rápida y se activó el Circuit Breaker.
+   */
+  evaluarSalidaPosicion(params: {
+    precioEntrada: number;
+    precioActual: number;
+    maxPrecioAlcanzado: number;
+    trailingActivationPct?: number; // Activa Trailing al subir +4%
+    trailingDistancePct?: number;   // Vende si retrocede 1.5% desde el pico
+    stopLossPct?: number;           // Stop-Loss estructurado -3%
+  }): { vender: boolean; motivo: string } {
+    const entrada = new Decimal(params.precioEntrada);
+    const actual = new Decimal(params.precioActual);
+    const pico = Decimal.max(params.maxPrecioAlcanzado, params.precioActual);
+
+    if (entrada.lte(0)) return { vender: false, motivo: '' };
+
+    const gananciaActualPct = actual.minus(entrada).div(entrada).mul(100);
+    const gananciaPicoPct = pico.minus(entrada).div(entrada).mul(100);
+    const retrocesoDesdePicoPct = pico.minus(actual).div(pico).mul(100);
+
+    const trailingAct = params.trailingActivationPct ?? 4.0;
+    const trailingDist = params.trailingDistancePct ?? 1.5;
+    const stopLoss = params.stopLossPct ?? 3.0;
+
+    // 1. Trailing Stop (asegura ganancia si ya subió +4% y retrocede 1.5% desde el máximo)
+    if (gananciaPicoPct.gte(trailingAct) && retrocesoDesdePicoPct.gte(trailingDist)) {
+      return {
+        vender: true,
+        motivo: `Trailing Stop ejecutado: pico +${gananciaPicoPct.toFixed(2)}%, salida en +${gananciaActualPct.toFixed(2)}%`,
+      };
+    }
+
+    // 2. Stop-Loss estructurado (corta pérdida si cae >= -3%)
+    if (gananciaActualPct.lte(-Math.abs(stopLoss))) {
+      return {
+        vender: true,
+        motivo: `Stop-Loss ejecutado: ${gananciaActualPct.toFixed(2)}% (límite -${stopLoss}%)`,
+      };
+    }
+
+    return { vender: false, motivo: '' };
+  }
+}
+
+export const riskManager = new RiskManager();
