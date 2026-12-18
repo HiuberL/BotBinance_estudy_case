@@ -4,6 +4,7 @@ import type { DashboardData } from '@/actions/bot.actions';
 import { useBotDashboard } from './useBotDashboard';
 import { BotConfigPanel } from './BotConfigPanel';
 import styles from '@/styles/botDashboard.module.css';
+import { useLivePricesWs } from './useLivePricesWs';
 
 interface Props {
   initialData: DashboardData;
@@ -31,9 +32,13 @@ export function BotDashboardView({ initialData }: Props) {
     handleForzarEscaneo,
     handleCambiarModo,
     handleGuardarCapitalSimulado,
+    handleReiniciarWorker,
   } = useBotDashboard(initialData);
 
   const bot = data.bot;
+  const preciosWs = useLivePricesWs(
+    posicionesAbiertas.map((p) => p.activo)
+  );
 
   if (!bot) {
     return (
@@ -54,8 +59,8 @@ export function BotDashboardView({ initialData }: Props) {
         <div>
           <h1 className={styles.title}>{bot.nombre}</h1>
           <p className={styles.subtitle}>
-            Modo: <strong>{bot.modo}</strong> · Red:{' '}
-            <strong>{bot.binanceTestnet ? 'TESTNET' : 'MAINNET (LIVE)'}</strong> · Estado:{' '}
+            Modo: <strong>{bot.modo}</strong> · Estrategia:{' '}
+            <strong>{bot.estrategia}</strong> · Estado:{' '}
             <strong>{bot.estado}</strong> · Último Heartbeat:{' '}
             <span suppressHydrationWarning>
               {bot.ultimoHeartbeat
@@ -102,15 +107,21 @@ export function BotDashboardView({ initialData }: Props) {
           >
             {bot.estado === 'ACTIVO' ? 'Pausar Bot' : 'Activar Bot'}
           </button>
+
+          <button
+            type="button"
+            onClick={handleReiniciarWorker}
+            className={styles.btnSecondary}
+          >
+            Reiniciar Worker
+          </button>
         </div>
       </header>
 
       <section className={styles.kpiGrid}>
         <div className={styles.card}>
           <p className={styles.kpiLabel}>
-            {bot.modo === 'LIVE'
-              ? `Total en Spot (${bot.binanceTestnet ? 'Testnet' : 'Live'})`
-              : 'Capital Asignado'}
+            {bot.modo === 'LIVE' ? 'Total en Spot (Mainnet)' : 'Capital Asignado'}
           </p>
           <p className={styles.kpiValue}>
             $
@@ -133,8 +144,10 @@ export function BotDashboardView({ initialData }: Props) {
         </div>
 
         <div className={styles.card}>
-          <p className={styles.kpiLabel}>Score Mínimo Compra</p>
-          <p className={styles.kpiValue}>{bot.scoreMinimo} / 100</p>
+          <p className={styles.kpiLabel}>Estrategia / Score Mín.</p>
+          <p className={styles.kpiValue}>
+            {bot.estrategia} · {bot.scoreMinimo}
+          </p>
         </div>
       </section>
 
@@ -150,11 +163,11 @@ export function BotDashboardView({ initialData }: Props) {
           <div className={styles.paperConfigControls}>
             <input
               type="number"
-              min="0.01"
+              min="10"
               step="any"
               value={montoSimulado}
               onChange={(e) => setMontoSimulado(e.target.value)}
-              placeholder="Ej. 15"
+              placeholder="Ej. 500"
               className={styles.inputMoney}
             />
 
@@ -184,150 +197,73 @@ export function BotDashboardView({ initialData }: Props) {
 
       <div className={styles.mainGrid}>
         <div>
-          {bot.modo === 'LIVE' && (() => {
-            // Filtrar solo las monedas que tu bot realmente ha operado o tiene en BD
-            const activosDelBot = new Set<string>([
-              ...posicionesAbiertas.map((p) => p.activo.toUpperCase()),
-              ...data.ordenes.map((o) => o.simbolo.replace(/USDT$/i, '').toUpperCase()),
-              ...data.historialOrdenesBinance.map((h) => h.symbol.replace(/USDT$/i, '').toUpperCase()),
-            ]);
-
-            const saldosRealesBinance = data.saldosBinance.filter(
-              (b) => b.asset !== 'USDT' && b.total > 0 && activosDelBot.has(b.asset.toUpperCase())
-            );
-
-            return (
-              <>
-                {/* 1. DIRECTO DE BINANCE (TESTNET O LIVE) — SOLO MONEDAS DEL BOT */}
-                <h2 className={styles.sectionTitle}>
-                  Posiciones Reales en Binance ({bot.binanceTestnet ? 'Spot Testnet' : 'Cuenta Live'}) —{' '}
-                  {saldosRealesBinance.length}
-                </h2>
-                <div className={styles.tableWrapper}>
-                  <table className={styles.table}>
-                    <thead>
-                      <tr>
-                        <th>Activo</th>
-                        <th>Disponible (Free)</th>
-                        <th>Bloqueado (Locked)</th>
-                        <th>Total Real</th>
-                        <th>Origen</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {saldosRealesBinance.length === 0 ? (
-                        <tr>
-                          <td colSpan={5}>
-                            No hay monedas operadas por el bot con saldo en{' '}
-                            {bot.binanceTestnet ? 'Spot Testnet' : 'Binance Live'}.
-                          </td>
-                        </tr>
-                      ) : (
-                        saldosRealesBinance.map((b) => (
-                          <tr key={b.asset}>
-                            <td><strong>{b.asset}</strong></td>
-                            <td>{b.free.toFixed(6)}</td>
-                            <td>{b.locked.toFixed(6)}</td>
-                            <td><strong>{b.total.toFixed(6)}</strong></td>
-                            <td><strong>BINANCE {bot.binanceTestnet ? 'TESTNET' : 'LIVE'}</strong></td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-
-                {/* 2. DESDE TU BASE DE DATOS LOCAL */}
-                <h2 className={styles.sectionTitle}>
-                  Posiciones en Base de Datos / Por Vender — {posicionesAbiertas.length} · Valor en Cripto: $
-                  {valorEnCriptos.toFixed(2)}
-                </h2>
-                <div className={styles.tableWrapper}>
-                  <table className={styles.table}>
-                    <thead>
-                      <tr>
-                        <th>Par</th>
-                        <th>Cantidad</th>
-                        <th>Precio Entrada</th>
-                        <th>Precio Actual</th>
-                        <th>Valor USD</th>
-                        <th>PnL Actual</th>
-                        <th>Origen</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {posicionesAbiertas.length === 0 ? (
-                        <tr>
-                          <td colSpan={7}>
-                            No hay posiciones por vender registradas en la base de datos.
-                          </td>
-                        </tr>
-                      ) : (
-                        posicionesAbiertas.map((pos) => (
-                          <tr key={pos.activo}>
-                            <td><strong>{pos.activo}USDT</strong></td>
-                            <td>{pos.saldoDisponible.toFixed(6)}</td>
-                            <td>${pos.costoPromedio.toFixed(4)}</td>
-                            <td>
-                              {pos.precioActual !== null ? `$${pos.precioActual.toFixed(4)}` : '-'}
-                            </td>
-                            <td><strong>${pos.valorActualUsd.toFixed(2)}</strong></td>
-                            <td className={pos.pnlNoRealizado >= 0 ? styles.positive : styles.negative}>
-                              {pos.pnlNoRealizado >= 0 ? '+' : ''}${pos.pnlNoRealizado.toFixed(2)} (
-                              {pos.pnlPorcentaje >= 0 ? '+' : ''}
-                              {pos.pnlPorcentaje}%)
-                            </td>
-                            <td><strong>BASE DE DATOS</strong></td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </>
-            );
-          })()}
-
-          {bot.modo !== 'LIVE' && (
+          {bot.modo === 'LIVE' && (
             <>
               <h2 className={styles.sectionTitle}>
-                Mis Monedas / Posiciones Abiertas ({posicionesAbiertas.length}) · Valor en Cripto: $
-                {valorEnCriptos.toFixed(2)}
+                Saldos Reales en Binance (Mainnet)
               </h2>
               <div className={styles.tableWrapper}>
                 <table className={styles.table}>
                   <thead>
                     <tr>
-                      <th>Moneda</th>
-                      <th>Unidades</th>
-                      <th>Costo Prom.</th>
-                      <th>Precio Actual</th>
-                      <th>Valor USD</th>
-                      <th>PnL No Realizado</th>
+                      <th>Activo</th>
+                      <th>Disponible (Free)</th>
+                      <th>Bloqueado en Orden (Locked)</th>
+                      <th>Total en Binance</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {posicionesAbiertas.length === 0 ? (
+                    {data.saldosBinance.length === 0 ? (
                       <tr>
-                        <td colSpan={6}>
-                          Sin monedas compradas aún. El bot está esperando una señal en USDT.
+                        <td colSpan={4}>
+                          Sin balances obtenidos. Verifica tus API Keys en <code>.env</code> y la conexión con Binance.
                         </td>
                       </tr>
                     ) : (
-                      posicionesAbiertas.map((pos) => (
-                        <tr key={pos.activo}>
-                          <td><strong>{pos.activo}</strong></td>
-                          <td>{pos.saldoDisponible.toFixed(6)}</td>
-                          <td>${pos.costoPromedio.toFixed(4)}</td>
-                          <td>
-                            {pos.precioActual !== null ? `$${pos.precioActual.toFixed(4)}` : '-'}
-                          </td>
-                          <td><strong>${pos.valorActualUsd.toFixed(2)}</strong></td>
-                          <td className={pos.pnlNoRealizado >= 0 ? styles.positive : styles.negative}>
-                            {pos.pnlNoRealizado >= 0 ? '+' : ''}${pos.pnlNoRealizado.toFixed(2)} (
-                            {pos.pnlPorcentaje >= 0 ? '+' : ''}
-                            {pos.pnlPorcentaje}%)
-                          </td>
+                      data.saldosBinance.map((item) => (
+                        <tr key={item.asset}>
+                          <td><strong>{item.asset}</strong></td>
+                          <td>{item.free.toFixed(6)}</td>
+                          <td>{item.locked.toFixed(6)}</td>
+                          <td><strong>{item.total.toFixed(6)}</strong></td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              <h2 className={styles.sectionTitle}>
+                Órdenes Abiertas en Binance (Mainnet) — {data.ordenesAbiertasBinance.length}
+              </h2>
+              <div className={styles.tableWrapper}>
+                <table className={styles.table}>
+                  <thead>
+                    <tr>
+                      <th>Par</th>
+                      <th>Order ID</th>
+                      <th>Client Order ID</th>
+                      <th>Cantidad Ejecutada</th>
+                      <th>Total USDT</th>
+                      <th>Estado</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.ordenesAbiertasBinance.length === 0 ? (
+                      <tr>
+                        <td colSpan={6}>
+                          No hay órdenes abiertas pendientes en Binance en este momento.
+                        </td>
+                      </tr>
+                    ) : (
+                      data.ordenesAbiertasBinance.map((ord) => (
+                        <tr key={ord.orderId}>
+                          <td><strong>{ord.symbol}</strong></td>
+                          <td>{ord.orderId}</td>
+                          <td>{ord.clientOrderId}</td>
+                          <td>{Number(ord.executedQty).toFixed(6)}</td>
+                          <td>${Number(ord.cummulativeQuoteQty).toFixed(2)}</td>
+                          <td><strong>{ord.status}</strong></td>
                         </tr>
                       ))
                     )}
@@ -336,6 +272,62 @@ export function BotDashboardView({ initialData }: Props) {
               </div>
             </>
           )}
+
+          <h2 className={styles.sectionTitle}>
+            Posiciones Abiertas en {bot.modo} ({posicionesAbiertas.length}) · Valor en Cripto: $
+            {valorEnCriptos.toFixed(2)}
+          </h2>
+          <div className={styles.tableWrapper}>
+            <table className={styles.table}>
+              <thead>
+                <tr>
+                  <th>Moneda</th>
+                  <th>Unidades</th>
+                  <th>Costo Prom.</th>
+                  <th>Precio Actual</th>
+                  <th>Valor USD</th>
+                  <th>PnL No Realizado</th>
+                </tr>
+              </thead>
+              <tbody>
+                {posicionesAbiertas.length === 0 ? (
+                  <tr>
+                    <td colSpan={6}>
+                      Sin monedas compradas aún. El bot está esperando una señal en USDT.
+                    </td>
+                  </tr>
+                ) : (
+                  posicionesAbiertas.map((pos) => {
+                    const precioVivo = preciosWs[pos.activo.toUpperCase()] ?? pos.precioActual;
+                    const valorUsd =
+                      precioVivo !== null
+                        ? pos.saldoDisponible * precioVivo
+                        : pos.valorActualUsd;
+                    const invertido = pos.saldoDisponible * pos.costoPromedio;
+                    const pnlUsd =
+                      precioVivo !== null ? valorUsd - invertido : pos.pnlNoRealizado;
+                    const pnlPct =
+                      invertido > 0 ? (pnlUsd / invertido) * 100 : pos.pnlPorcentaje;
+
+                    return (
+                      <tr key={pos.activo}>
+                        <td><strong>{pos.activo}</strong></td>
+                        <td>{pos.saldoDisponible.toFixed(6)}</td>
+                        <td>${pos.costoPromedio.toFixed(4)}</td>
+                        <td>{precioVivo !== null ? `$${precioVivo.toFixed(4)}` : '-'}</td>
+                        <td><strong>${valorUsd.toFixed(2)}</strong></td>
+                        <td className={pnlUsd >= 0 ? styles.positive : styles.negative}>
+                          {pnlUsd >= 0 ? '+' : ''}${pnlUsd.toFixed(2)} (
+                          {pnlPct >= 0 ? '+' : ''}
+                          {pnlPct.toFixed(2)}%)
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
 
           <h2 className={styles.sectionTitle}>Watchlist del Scanner (Proceso 1 — Binance Dinámico)</h2>
           <div className={styles.tableWrapper}>
@@ -407,7 +399,7 @@ export function BotDashboardView({ initialData }: Props) {
                   <th>Total USDT</th>
                   <th>Comisión</th>
                   <th>PnL</th>
-                  <th>Motivo</th>
+                  <th>Motivo / Estrategia</th>
                 </tr>
               </thead>
               <tbody>
@@ -434,46 +426,6 @@ export function BotDashboardView({ initialData }: Props) {
                         {o.pnlRealizado !== null ? `$${o.pnlRealizado.toFixed(2)}` : '-'}
                       </td>
                       <td>{o.motivoSenal}</td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          {/* 3. HISTORIAL REAL DE ÓRDENES EJECUTADAS EN BINANCE */}
-          <h2 className={styles.sectionTitle}>
-            Historial Real en Binance ({bot.binanceTestnet ? 'Spot Testnet' : 'Cuenta Live'}) —{' '}
-            {data.historialOrdenesBinance.length}
-          </h2>
-          <div className={styles.tableWrapper}>
-            <table className={styles.table}>
-              <thead>
-                <tr>
-                  <th>Par</th>
-                  <th>Order ID</th>
-                  <th>Client Order ID</th>
-                  <th>Ejecutado</th>
-                  <th>Total USDT</th>
-                  <th>Estado</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.historialOrdenesBinance.length === 0 ? (
-                  <tr>
-                    <td colSpan={6}>
-                      Sin historial consultado en Binance todavía.
-                    </td>
-                  </tr>
-                ) : (
-                  data.historialOrdenesBinance.map((ord) => (
-                    <tr key={`${ord.symbol}-${ord.orderId}`}>
-                      <td><strong>{ord.symbol}</strong></td>
-                      <td>{ord.orderId}</td>
-                      <td>{ord.clientOrderId}</td>
-                      <td>{Number(ord.executedQty).toFixed(6)}</td>
-                      <td>${Number(ord.cummulativeQuoteQty).toFixed(2)}</td>
-                      <td><strong>{ord.status}</strong></td>
                     </tr>
                   ))
                 )}

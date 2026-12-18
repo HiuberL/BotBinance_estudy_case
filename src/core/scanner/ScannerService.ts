@@ -2,7 +2,6 @@ import { PrismaClient, EstadoWatchlist } from '@prisma/client';
 import { ENV } from '../config/env';
 import { marketData } from '../market/MarketData';
 import { ResultadoScanner, Timeframe, VelaOHLCV } from '../types';
-import { calcularEMA, calcularMACD, calcularRSI, calcularRVOL } from './indicators';
 
 const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined;
@@ -12,6 +11,131 @@ const prisma = globalForPrisma.prisma ?? new PrismaClient();
 
 if (process.env.NODE_ENV !== 'production') {
   globalForPrisma.prisma = prisma;
+}
+
+interface ResultadoMACD {
+  macd: number;
+  senal: number;
+  histograma: number;
+  histogramaPrevio: number;
+}
+
+function calcularEMA(valores: number[], periodo: number): number | null {
+  if (periodo <= 0 || valores.length < periodo) return null;
+
+  let sumaInicial = 0;
+  for (let i = 0; i < periodo; i++) {
+    sumaInicial += valores[i];
+  }
+  let ema = sumaInicial / periodo;
+  const multiplicador = 2 / (periodo + 1);
+
+  for (let i = periodo; i < valores.length; i++) {
+    ema = (valores[i] - ema) * multiplicador + ema;
+  }
+
+  return Number(ema.toFixed(8));
+}
+
+function calcularSerieEMA(valores: number[], periodo: number): number[] {
+  if (periodo <= 0 || valores.length < periodo) return [];
+
+  const serie: number[] = [];
+  let sumaInicial = 0;
+  for (let i = 0; i < periodo; i++) {
+    sumaInicial += valores[i];
+  }
+  let ema = sumaInicial / periodo;
+  serie.push(ema);
+
+  const multiplicador = 2 / (periodo + 1);
+  for (let i = periodo; i < valores.length; i++) {
+    ema = (valores[i] - ema) * multiplicador + ema;
+    serie.push(ema);
+  }
+
+  return serie;
+}
+
+function calcularRSI(valores: number[], periodo = 14): number | null {
+  if (valores.length <= periodo) return null;
+
+  let ganancias = 0;
+  let perdidas = 0;
+
+  for (let i = 1; i <= periodo; i++) {
+    const diff = valores[i] - valores[i - 1];
+    if (diff >= 0) ganancias += diff;
+    else perdidas += Math.abs(diff);
+  }
+
+  let avgGain = ganancias / periodo;
+  let avgLoss = perdidas / periodo;
+
+  for (let i = periodo + 1; i < valores.length; i++) {
+    const diff = valores[i] - valores[i - 1];
+    const gananciaActual = diff > 0 ? diff : 0;
+    const perdidaActual = diff < 0 ? Math.abs(diff) : 0;
+
+    avgGain = (avgGain * (periodo - 1) + gananciaActual) / periodo;
+    avgLoss = (avgLoss * (periodo - 1) + perdidaActual) / periodo;
+  }
+
+  if (avgLoss === 0) return 100;
+  const rs = avgGain / avgLoss;
+  const rsi = 100 - 100 / (1 + rs);
+  return Number(rsi.toFixed(2));
+}
+
+function calcularRVOL(velas: VelaOHLCV[], periodo = 20): number | null {
+  if (velas.length < periodo + 1) return null;
+
+  const velasPrevias = velas.slice(-(periodo + 1), -1);
+  const velaActual = velas[velas.length - 1];
+
+  const promedioVolumen =
+    velasPrevias.reduce((acc, v) => acc + v.volume, 0) / velasPrevias.length;
+
+  if (!Number.isFinite(promedioVolumen) || promedioVolumen <= 0) return null;
+
+  return Number((velaActual.volume / promedioVolumen).toFixed(2));
+}
+
+function calcularMACD(
+  valores: number[],
+  rapida = 12,
+  lenta = 26,
+  senalPeriodo = 9
+): ResultadoMACD | null {
+  if (valores.length < lenta + senalPeriodo) return null;
+
+  const emaRapida = calcularSerieEMA(valores, rapida);
+  const emaLenta = calcularSerieEMA(valores, lenta);
+
+  if (emaRapida.length === 0 || emaLenta.length === 0) return null;
+
+  const offset = emaRapida.length - emaLenta.length;
+  const macdLine: number[] = [];
+
+  for (let i = 0; i < emaLenta.length; i++) {
+    macdLine.push(emaRapida[i + offset] - emaLenta[i]);
+  }
+
+  const signalLine = calcularSerieEMA(macdLine, senalPeriodo);
+  if (signalLine.length < 2) return null;
+
+  const macdOffset = macdLine.length - signalLine.length;
+  const ultimoMacd = macdLine[macdLine.length - 1];
+  const ultimaSenal = signalLine[signalLine.length - 1];
+  const prevMacd = macdLine[macdLine.length - 2];
+  const prevSenal = signalLine[signalLine.length - 2];
+
+  return {
+    macd: Number(ultimoMacd.toFixed(8)),
+    senal: Number(ultimaSenal.toFixed(8)),
+    histograma: Number((ultimoMacd - ultimaSenal).toFixed(8)),
+    histogramaPrevio: Number((prevMacd - prevSenal).toFixed(8)),
+  };
 }
 
 export class ScannerService {
@@ -24,9 +148,12 @@ export class ScannerService {
     }
 
     const velaCerrada = velas[velas.length - 2];
+    if (!Number.isFinite(velaCerrada.open) || velaCerrada.open <= 0) {
+      return { esBreakout: false, motivo: '' };
+    }
+
     const cambioPct = ((velaCerrada.close - velaCerrada.open) / velaCerrada.open) * 100;
 
-    // Breakout explosivo o momentum fuerte con volumen real
     if (
       (rvol >= 3.0 && cambioPct >= 2.5 && cambioPct <= 10.0) ||
       (rvol >= 2.2 && cambioPct >= 2.0 && cambioPct <= 8.0)
@@ -74,12 +201,13 @@ export class ScannerService {
     const listaSimbolos =
       simbolos && simbolos.length > 0
         ? simbolos
-        : await marketData.obtenerTopParesDinamicos(25);
+        : await marketData.obtenerTopParesDinamicos(25, 120_000, useTestnet);
 
     const snapshots = await marketData.obtenerSnapshotsMercado(listaSimbolos, {
       useTestnet,
       ttlMs: 30_000,
     });
+
     const resultados: ResultadoScanner[] = [];
 
     for (let i = 0; i < snapshots.length; i++) {
@@ -166,7 +294,10 @@ export class ScannerService {
           await this.esperar(250);
         }
 
-        const velas = await marketData.obtenerVelas(snap.simbolo, timeframe, 220);
+        const velas = await marketData.obtenerVelas(snap.simbolo, timeframe, 220, {
+          useTestnet,
+          ttlMs: 60_000,
+        });
         const closesCerrados = velas.slice(0, -1).map((v) => v.close);
 
         const ema50 = calcularEMA(closesCerrados, 50);
@@ -178,12 +309,20 @@ export class ScannerService {
         let score = 0;
         const razones: string[] = [];
 
+        if (snap.cambio24hPct >= 8) {
+          score += 15;
+          razones.push(`Subida fuerte 24h (+${snap.cambio24hPct.toFixed(2)}%)`);
+        } else if (snap.cambio24hPct >= 4) {
+          score += 10;
+          razones.push(`Buena subida 24h (+${snap.cambio24hPct.toFixed(2)}%)`);
+        }
+
         if (ema50 !== null && ema200 !== null) {
           if (ema50 > ema200 && snap.precioActual > ema50) {
-            score += 30;
+            score += 25;
             razones.push('EMA50>EMA200 alcista');
           } else if (ema50 > ema200) {
-            score += 20;
+            score += 15;
             razones.push('EMA50>EMA200');
           } else if (snap.precioActual > ema50) {
             score += 10;
@@ -193,16 +332,15 @@ export class ScannerService {
 
         if (rsi14 !== null) {
           if (rsi14 >= 40 && rsi14 <= 60) {
-            score += 25;
+            score += 20;
             razones.push(`RSI sano (${rsi14})`);
           } else if (rsi14 >= 30 && rsi14 < 40) {
-            score += 20;
+            score += 15;
             razones.push(`RSI rebote (${rsi14})`);
           } else if (rsi14 > 60 && rsi14 <= 70) {
             score += 15;
             razones.push(`RSI impulso (${rsi14})`);
           } else if (rsi14 > 70 && rvol !== null && rvol >= 2.0) {
-            // No bloquear rallies fuertes cuando el volumen lo respalda
             score += 15;
             razones.push(`RSI momentum alto (${rsi14}) con RVOL`);
           } else if (rsi14 > 70) {
@@ -212,10 +350,10 @@ export class ScannerService {
 
         if (rvol !== null) {
           if (rvol >= 1.5) {
-            score += 25;
+            score += 20;
             razones.push(`RVOL fuerte (${rvol}x)`);
           } else if (rvol >= 1.1) {
-            score += 15;
+            score += 12;
             razones.push(`RVOL activo (${rvol}x)`);
           } else {
             score += 5;
@@ -237,6 +375,8 @@ export class ScannerService {
           score = Math.max(score, scoreMinimo + 5);
           razones.unshift(breakout.motivo);
         }
+
+        score = Math.min(100, score);
 
         const estado: ResultadoScanner['estado'] =
           score >= scoreMinimo ? 'CANDIDATA' : 'OBSERVANDO';
@@ -275,7 +415,7 @@ export class ScannerService {
       }
     }
 
-    resultados.sort((a, b) => b.score - a.score);
+    resultados.sort((a, b) => b.score - a.score || b.cambio24hPct! - a.cambio24hPct!);
     await this.guardarEnWatchlist(resultados);
 
     return resultados;
@@ -300,7 +440,10 @@ export class ScannerService {
       motivo: r.motivo,
     }));
 
-    await prisma.botWatchlist.createMany({ data: dataToInsert });
+    await prisma.$transaction([
+      prisma.botWatchlist.deleteMany(),
+      prisma.botWatchlist.createMany({ data: dataToInsert }),
+    ]);
   }
 }
 

@@ -9,6 +9,7 @@ import {
   configurarCapitalSimulado,
   forzarEscaneoManual,
   type DashboardData,
+  reiniciarWorkerConNuevoModo,
 } from '@/actions/bot.actions';
 
 export function useBotDashboard(initialData: DashboardData) {
@@ -47,7 +48,7 @@ export function useBotDashboard(initialData: DashboardData) {
   useEffect(() => {
     const timer = setInterval(() => {
       void cargarDatos();
-    }, 15000);
+    }, 1000);
 
     return () => clearInterval(timer);
   }, [cargarDatos]);
@@ -74,21 +75,26 @@ export function useBotDashboard(initialData: DashboardData) {
     if (!data.bot) return;
     const siguienteModo = data.bot.modo === 'PAPER' ? 'LIVE' : 'PAPER';
 
-    if (
-      siguienteModo === 'LIVE' &&
-      !window.confirm(
-        '¿Seguro que deseas cambiar a modo LIVE (Real/Testnet)? El bot se pondrá en PAUSA por seguridad.'
-      )
-    ) {
-      return;
-    }
-
     setCambiandoModo(true);
     try {
       await cambiarModoBot(data.bot.id, siguienteModo);
       await cargarDatos();
     } finally {
       setCambiandoModo(false);
+    }
+  };
+
+  const handleReiniciarWorker = async () => {
+    if (!data.bot) return;
+    const nuevoModo = data.bot.modo === 'LIVE' ? 'LIVE' : 'TESTNET';
+    if (!window.confirm(`¿Reiniciar worker con modo ${nuevoModo}? Esto actualizará los sockets.`)) {
+      return;
+    }
+    try {
+      await reiniciarWorkerConNuevoModo(data.bot.id, nuevoModo);
+      await cargarDatos();
+    } catch (err) {
+      console.error('[UI] Error reiniciando worker:', err);
     }
   };
 
@@ -124,7 +130,7 @@ export function useBotDashboard(initialData: DashboardData) {
     }
   };
 
-  // Solo en modo LIVE prioriza el saldo real de Binance; en PAPER usa el saldo virtual de la BD
+  // En modo LIVE usa el saldo real de Mainnet; en PAPER usa el saldo simulado en BD (sobre precios de Testnet)
   const esModoLive = data.bot?.modo === 'LIVE';
   const saldoUsdtBinance = data.saldosBinance.find(
     (b) => b.asset.toUpperCase() === 'USDT'
@@ -172,5 +178,6 @@ export function useBotDashboard(initialData: DashboardData) {
     handleForzarEscaneo,
     handleGuardarCapitalSimulado,
     cargarDatos,
+    handleReiniciarWorker
   };
 }

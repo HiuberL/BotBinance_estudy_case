@@ -1,6 +1,18 @@
-import { ModoTrading, EstadoBot, LadoOrden, EstadoOrden } from '@prisma/client';
+import {
+  ModoTrading,
+  EstadoBot,
+  LadoOrden,
+  EstadoOrden,
+  EstrategiaBot,
+} from '@prisma/client';
 
 export type Timeframe = '1m' | '5m' | '15m' | '1h' | '4h' | '1d';
+
+export type RegimenMercado =
+  | 'TENDENCIA_ALCISTA'
+  | 'LATERAL'
+  | 'VOLATIL_BAJISTA'
+  | 'DESCONOCIDO';
 
 export interface VelaOHLCV {
   openTime: number;
@@ -40,13 +52,14 @@ export interface ResultadoScanner {
   estado: 'CANDIDATA' | 'OBSERVANDO' | 'DESCARTADA';
   motivo: string;
 }
+
 export interface OrdenRequest {
   botId: string;
-  clientOrderId: string;      // Único para evitar duplicados tras apagón
+  clientOrderId: string; // Único para evitar duplicados tras apagón
   simbolo: string;
   lado: LadoOrden;
-  cantidad?: number;          // Para ventas (SELL)
-  montoUsdt?: number;         // Para compras (BUY)
+  cantidad?: number; // Para ventas (SELL)
+  montoUsdt?: number; // Para compras (BUY)
   precioReferencia: number;
   motivoSenal: string;
 }
@@ -75,7 +88,25 @@ export interface TradingAdapter {
   obtenerSaldo(botId: string, activo: string): Promise<SaldoActivo>;
   obtenerTodosLosSaldos(botId: string): Promise<SaldoActivo[]>;
   ejecutarOrden(req: OrdenRequest): Promise<OrdenResult>;
-  verificarOrdenPorClientId(clientOrderId: string, simbolo: string): Promise<OrdenResult | null>;
+  verificarOrdenPorClientId(
+    clientOrderId: string,
+    simbolo: string
+  ): Promise<OrdenResult | null>;
+}
+
+export interface NivelGridConfig {
+  nivel: number;
+  precioCompra: number;
+  precioVenta: number;
+  montoUsdt: number;
+}
+
+export interface DecisionEstrategia {
+  regimen: RegimenMercado;
+  estrategiaElegida: Exclude<EstrategiaBot, 'AUTO'>;
+  motivo: string;
+  soporte?: number;
+  resistencia?: number;
 }
 
 export interface ContextoBot {
@@ -83,6 +114,7 @@ export interface ContextoBot {
   nombre: string;
   modo: ModoTrading;
   estado: EstadoBot;
+  estrategia: EstrategiaBot;
   capitalAsignado: number;
   maxPosiciones: number;
   maxPerdidaDiariaPct: number;
@@ -90,6 +122,10 @@ export interface ContextoBot {
   comisionSimuladaPct: number;
   timeframe: Timeframe;
   scoreMinimo: number;
+  gridNiveles: number;
+  gridRangoPct: number;
+  dcaCaidaPct: number;
+  dcaMaxOrdenes: number;
   ultimoHeartbeat: Date | null;
   ultimaVelaEvaluada: Date | null;
 }

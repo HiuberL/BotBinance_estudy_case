@@ -55,19 +55,31 @@ interface VelasCacheEntry {
   actualizadoEn: number;
 }
 
+export type PrecioListener = (symbol: string, precio: number) => void;
+
 export class MarketDataService {
   private preciosStream = new Map<string, PrecioCacheEntry>();
   private preciosRestCache = new Map<string, PrecioCacheEntry>();
   private snapshotsCache = new Map<string, SnapshotsCacheEntry>();
   private velasCache = new Map<string, VelasCacheEntry>();
-  private topParesCache: { data: string[]; actualizadoEn: number } | null = null;
+  private topParesCache = new Map<string, { data: string[]; actualizadoEn: number }>();
+  private obiCache = new Map<
+    string,
+    { obi: number; bidVol: number; askVol: number; actualizadoEn: number }
+  >();
   private restEnfriadoHasta = 0;
+
+  private listeners = new Set<PrecioListener>();
 
   private simbolosSuscritos = new Set<string>();
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private useTestnetStream = Boolean(ENV.BINANCE_TESTNET_ENABLED);
+
+  // Externalizado: frescura máxima del stream y TTL base por defecto
+  private maxEdadStreamMs = Math.max(1000, ENV.WORKER_HEARTBEAT_MS || 15_000);
+  private defaultTtlMs = Math.max(1000, ENV.WORKER_HEARTBEAT_MS || 20_000);
 
   private getStreamBaseUrl(useTestnet: boolean): string {
     return useTestnet ? BINANCE_TESTNET_WS_URL : BINANCE_WS_URL;
@@ -78,9 +90,55 @@ export class MarketDataService {
   }
 
   /**
+   * Suscribe un listener para reaccionar en tiempo real a cada tick recibido por WebSocket.
+   * Devuelve una función para cancelar la suscripción.
+   */
+  onPrecio(cb: PrecioListener): () => void {
+    this.listeners.add(cb);
+    return () => {
+      this.listeners.delete(cb);
+    };
+  }
+
+  /**
+   * Configura dinámicamente la velocidad/frescura del stream y cachés desde BotConfig / Worker.
+   */
+  configurarVelocidadActualizacion(params: {
+    frescuraStreamMs?: number;
+    ttlCacheMs?: number;
+  }): void {
+    if (
+      typeof params.frescuraStreamMs === 'number' &&
+      Number.isFinite(params.frescuraStreamMs) &&
+      params.frescuraStreamMs >= 1000
+    ) {
+      this.maxEdadStreamMs = params.frescuraStreamMs;
+    }
+    if (
+      typeof params.ttlCacheMs === 'number' &&
+      Number.isFinite(params.ttlCacheMs) &&
+      params.ttlCacheMs >= 1000
+    ) {
+      this.defaultTtlMs = params.ttlCacheMs;
+    }
+  }
+
+  /**
+   * Limpia cachés en memoria para forzar lectura fresca según la nueva configuración.
+   */
+  limpiarCaches(): void {
+    this.preciosRestCache.clear();
+    this.snapshotsCache.clear();
+    this.velasCache.clear();
+    this.topParesCache.clear();
+    this.obiCache.clear();
+  }
+
+  /**
    * Reinicia el stream con el modo especificado (TESTNET o LIVE)
    */
   reiniciarStream(modo: 'TESTNET' | 'LIVE'): void {
+    this.closedByUser = false;
     this.useTestnetStream = modo === 'TESTNET';
     this.conectarStream();
   }
@@ -171,6 +229,15 @@ export class MarketDataService {
             precio: closePrice,
             actualizadoEn: Date.now(),
           });
+
+          // Notificar en tiempo real a los listeners (ej. ExecutorService)
+          for (const cb of this.listeners) {
+            try {
+              cb(symbol, closePrice);
+            } catch {
+              // Aislar errores de un listener para no interrumpir el stream
+            }
+          }
         }
       } catch {
         // Ignorar mensajes no JSON
@@ -194,22 +261,83 @@ export class MarketDataService {
   }
 
   /**
-   * Obtiene el precio actual priorizando el stream en memoria;
-   * si aún no hay dato fresco (< 15s), usa caché REST o consulta el endpoint REST correspondiente.
+   * Calcula el Order Book Imbalance (OBI) en tiempo real usando /api/v3/depth.
+   * Retorna un valor entre -1 (presión vendedora extrema) y +1 (presión compradora extrema).
+   */
+  async obtenerOrderBookImbalance(
+    simbolo: string,
+    options?: { useTestnet?: boolean; limit?: number; ttlMs?: number }
+  ): Promise<{ obi: number; bidVol: number; askVol: number }> {
+    const cleanSymbol = simbolo.trim().toUpperCase();
+    const useTestnet = options?.useTestnet ?? this.useTestnetStream;
+    const limit = options?.limit ?? 20;
+    const ttlMs = options?.ttlMs ?? 10_000;
+    const cacheKey = `${useTestnet ? 'TESTNET' : 'VISION'}:${cleanSymbol}:${limit}`;
+    const ahora = Date.now();
+
+    const cached = this.obiCache.get(cacheKey);
+    if (cached && ahora - cached.actualizadoEn <= ttlMs) {
+      return { obi: cached.obi, bidVol: cached.bidVol, askVol: cached.askVol };
+    }
+
+    if (this.estaRestEnfriado()) {
+      return cached
+        ? { obi: cached.obi, bidVol: cached.bidVol, askVol: cached.askVol }
+        : { obi: 0, bidVol: 0, askVol: 0 };
+    }
+
+    const baseUrl = this.getRestBaseUrl(useTestnet);
+    try {
+      const res = await fetch(
+        `${baseUrl}/api/v3/depth?symbol=${encodeURIComponent(cleanSymbol)}&limit=${limit}`,
+        { cache: 'no-store' }
+      );
+      if (!res.ok) {
+        if (res.status === 429 || res.status === 418) {
+          this.registrarEnfriamientoRest(res);
+        }
+        return cached
+          ? { obi: cached.obi, bidVol: cached.bidVol, askVol: cached.askVol }
+          : { obi: 0, bidVol: 0, askVol: 0 };
+      }
+
+      const data = (await res.json()) as {
+        bids: [string, string][];
+        asks: [string, string][];
+      };
+
+      const bidVol = data.bids.reduce((acc, [p, q]) => acc + parseFloat(p) * parseFloat(q), 0);
+      const askVol = data.asks.reduce((acc, [p, q]) => acc + parseFloat(p) * parseFloat(q), 0);
+      const total = bidVol + askVol;
+      const obi = total > 0 ? Number(((bidVol - askVol) / total).toFixed(4)) : 0;
+
+      this.obiCache.set(cacheKey, { obi, bidVol, askVol, actualizadoEn: ahora });
+      return { obi, bidVol, askVol };
+    } catch {
+      return cached
+        ? { obi: cached.obi, bidVol: cached.bidVol, askVol: cached.askVol }
+        : { obi: 0, bidVol: 0, askVol: 0 };
+    }
+  }
+
+  /**
+   * Obtiene el precio actual priorizando el stream en memoria dentro de la frescura configurada;
+   * si supera ese umbral o no hay dato, usa caché REST o consulta el endpoint REST correspondiente.
    */
   async obtenerPrecioActual(
     simbolo: string,
-    options?: { useTestnet?: boolean; ttlMs?: number }
+    options?: { useTestnet?: boolean; ttlMs?: number; maxEdadStreamMs?: number }
   ): Promise<number> {
     const cleanSymbol = simbolo.trim().toUpperCase();
-    const ttlMs = options?.ttlMs ?? 20_000;
+    const ttlMs = options?.ttlMs ?? this.defaultTtlMs;
+    const maxEdadStream = options?.maxEdadStreamMs ?? this.maxEdadStreamMs;
     const useTestnet = options?.useTestnet ?? this.useTestnetStream;
 
     this.suscribirPrecios([cleanSymbol], useTestnet);
 
     const ahora = Date.now();
     const desdeStream = this.preciosStream.get(cleanSymbol);
-    if (desdeStream && ahora - desdeStream.actualizadoEn <= 15_000) {
+    if (desdeStream && ahora - desdeStream.actualizadoEn <= maxEdadStream) {
       return desdeStream.precio;
     }
 
@@ -252,7 +380,7 @@ export class MarketDataService {
   }
 
   /**
-   * Obtiene velas históricas OHLCV desde Binance con caché corta para reducir weight
+   * Obtiene velas históricas OHLCV desde Binance con TTL configurable para reducir weight
    */
   async obtenerVelas(
     simbolo: string,
@@ -262,7 +390,7 @@ export class MarketDataService {
   ): Promise<VelaOHLCV[]> {
     const cleanSymbol = simbolo.trim().toUpperCase();
     const useTestnet = options?.useTestnet ?? this.useTestnetStream;
-    const ttlMs = options?.ttlMs ?? 60_000;
+    const ttlMs = options?.ttlMs ?? this.defaultTtlMs;
     const cacheKey = `${useTestnet ? 'TESTNET' : 'VISION'}:${cleanSymbol}:${interval}:${limit}`;
     const ahora = Date.now();
 
@@ -307,27 +435,37 @@ export class MarketDataService {
 
   /**
    * Trae dinámicamente los pares USDT con mayor subida y volumen en Binance
-   * (sin depender de una lista quemada), con caché para evitar llamadas repetidas.
+   * según el volumen mínimo configurado, con caché configurable.
    */
-  async obtenerTopParesDinamicos(limite = 25, ttlMs = 120_000): Promise<string[]> {
+  async obtenerTopParesDinamicos(
+    limite = 25,
+    ttlMs = this.defaultTtlMs,
+    useTestnet = this.useTestnetStream,
+    minQuoteVolume = ENV.SCANNER_MIN_VOLUMEN_24H_USD
+  ): Promise<string[]> {
+    const cacheKey = `${useTestnet ? 'TESTNET' : 'VISION'}:${minQuoteVolume}`;
     const ahora = Date.now();
-    if (this.topParesCache && ahora - this.topParesCache.actualizadoEn <= ttlMs) {
-      return this.topParesCache.data.slice(0, limite);
+    const cached = this.topParesCache.get(cacheKey);
+
+    if (cached && ahora - cached.actualizadoEn <= ttlMs) {
+      return cached.data.slice(0, limite);
     }
 
     if (this.estaRestEnfriado()) {
-      return this.topParesCache ? this.topParesCache.data.slice(0, limite) : UNIVERSO_BASE_USDT;
+      return cached ? cached.data.slice(0, limite) : UNIVERSO_BASE_USDT;
     }
 
+    const baseUrl = this.getRestBaseUrl(useTestnet);
+
     try {
-      const res = await fetch(`${BINANCE_VISION_URL}/api/v3/ticker/24hr`, {
+      const res = await fetch(`${baseUrl}/api/v3/ticker/24hr`, {
         cache: 'no-store',
       });
       if (!res.ok) {
         if (res.status === 429 || res.status === 418) {
           this.registrarEnfriamientoRest(res);
         }
-        return this.topParesCache ? this.topParesCache.data.slice(0, limite) : UNIVERSO_BASE_USDT;
+        return cached ? cached.data.slice(0, limite) : UNIVERSO_BASE_USDT;
       }
 
       const all = (await res.json()) as BinanceTicker24hr[];
@@ -339,30 +477,55 @@ export class MarketDataService {
             !t.symbol.endsWith('UPUSDT') &&
             !t.symbol.endsWith('DOWNUSDT') &&
             !['USDCUSDT', 'FDUSDUSDT', 'TUSDUSDT', 'USDPUSDT', 'DAIUSDT'].includes(t.symbol) &&
-            parseFloat(t.quoteVolume) > 5_000_000
+            parseFloat(t.quoteVolume) >= minQuoteVolume
         )
         .sort((a, b) => parseFloat(b.priceChangePercent) - parseFloat(a.priceChangePercent))
-        .slice(0, limite)
         .map((t) => t.symbol);
 
-      this.topParesCache = { data: pares, actualizadoEn: ahora };
-      return pares;
+      if (pares.length > 0) {
+        this.topParesCache.set(cacheKey, { data: pares, actualizadoEn: ahora });
+        return pares.slice(0, limite);
+      }
+      console.log(UNIVERSO_BASE_USDT);
+      return UNIVERSO_BASE_USDT;
     } catch {
-      return this.topParesCache ? this.topParesCache.data.slice(0, limite) : UNIVERSO_BASE_USDT;
+      return cached ? cached.data.slice(0, limite) : UNIVERSO_BASE_USDT;
     }
+  }
+
+  private mapearTickerASnapshot(t: BinanceTicker24hr, timestamp: number): SnapshotMercado {
+    const baseAsset = t.symbol.replace(/USDT$/, '');
+    const bidPrice = parseFloat(t.bidPrice);
+    const askPrice = parseFloat(t.askPrice);
+    const spreadPct = askPrice > 0 ? ((askPrice - bidPrice) / askPrice) * 100 : 0;
+
+    return {
+      simbolo: t.symbol,
+      baseAsset,
+      precioActual: parseFloat(t.lastPrice),
+      bidPrice,
+      askPrice,
+      spreadPct: Number(spreadPct.toFixed(4)),
+      volumen24hUsd: parseFloat(t.quoteVolume),
+      cambio24hPct: parseFloat(t.priceChangePercent),
+      marketCapUsd: null,
+      timestamp,
+    };
   }
 
   /**
    * Obtiene snapshot completo en vivo (precio, spread, volumen 24h y cambio 24h)
-   * soportando Testnet o visión/mercado según corresponda y con caché corta.
+   * soportando Testnet o visión/mercado según corresponda y con TTL configurable.
    */
   async obtenerSnapshotsMercado(
     simbolos: string[] = UNIVERSO_BASE_USDT,
     options?: { useTestnet?: boolean; ttlMs?: number }
   ): Promise<SnapshotMercado[]> {
     const useTestnet = options?.useTestnet ?? this.useTestnetStream;
-    const ttlMs = options?.ttlMs ?? 30_000;
-    const unicos = Array.from(new Set(simbolos.map((s) => s.trim().toUpperCase())));
+    const ttlMs = options?.ttlMs ?? this.defaultTtlMs;
+    const unicos = Array.from(new Set(simbolos.map((s) => s.trim().toUpperCase()).filter(Boolean)));
+    if (unicos.length === 0) return [];
+
     const cacheKey = `${useTestnet ? 'TESTNET' : 'VISION'}:${unicos.slice().sort().join(',')}`;
     const ahora = Date.now();
 
@@ -387,6 +550,29 @@ export class MarketDataService {
       if (tickerRes.status === 429 || tickerRes.status === 418) {
         this.registrarEnfriamientoRest(tickerRes);
       }
+
+      if (tickerRes.status === 400 && !this.estaRestEnfriado()) {
+        const snapshotsIndividuales: SnapshotMercado[] = [];
+        for (const sym of unicos) {
+          try {
+            const singleRes = await fetch(
+              `${baseUrl}/api/v3/ticker/24hr?symbol=${encodeURIComponent(sym)}`,
+              { cache: 'no-store' }
+            );
+            if (singleRes.ok) {
+              const singleTicker = (await singleRes.json()) as BinanceTicker24hr;
+              snapshotsIndividuales.push(this.mapearTickerASnapshot(singleTicker, ahora));
+            }
+          } catch {
+            // Omitir símbolos no disponibles en este entorno
+          }
+        }
+        if (snapshotsIndividuales.length > 0) {
+          this.snapshotsCache.set(cacheKey, { data: snapshotsIndividuales, actualizadoEn: ahora });
+          return snapshotsIndividuales;
+        }
+      }
+
       if (cached) {
         return cached.data;
       }
@@ -394,26 +580,7 @@ export class MarketDataService {
     }
 
     const tickers = (await tickerRes.json()) as BinanceTicker24hr[];
-
-    const snapshots = tickers.map((t) => {
-      const baseAsset = t.symbol.replace(/USDT$/, '');
-      const bidPrice = parseFloat(t.bidPrice);
-      const askPrice = parseFloat(t.askPrice);
-      const spreadPct = askPrice > 0 ? ((askPrice - bidPrice) / askPrice) * 100 : 0;
-
-      return {
-        simbolo: t.symbol,
-        baseAsset,
-        precioActual: parseFloat(t.lastPrice),
-        bidPrice,
-        askPrice,
-        spreadPct: Number(spreadPct.toFixed(4)),
-        volumen24hUsd: parseFloat(t.quoteVolume),
-        cambio24hPct: parseFloat(t.priceChangePercent),
-        marketCapUsd: null,
-        timestamp: ahora,
-      };
-    });
+    const snapshots = tickers.map((t) => this.mapearTickerASnapshot(t, ahora));
 
     this.snapshotsCache.set(cacheKey, { data: snapshots, actualizadoEn: ahora });
     return snapshots;

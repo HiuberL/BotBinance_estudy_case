@@ -4,18 +4,49 @@ services:
     container_name: cryptobot_pg
     restart: unless-stopped
     environment:
-      POSTGRES_USER: admin_bot
-      POSTGRES_PASSWORD: bot_password_2026
-      POSTGRES_DB: cryptobot_db
+      POSTGRES_USER: ${POSTGRES_USER:-admin_bot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bot_password_2026}
+      POSTGRES_DB: ${POSTGRES_DB:-cryptobot_db}
     ports:
-      - "5433:5432"   # Puerto 5433 en tu PC para no chocar con otros PostgreSQL
+      - "${POSTGRES_PORT:-5433}:5432"   # Puerto 5433 en tu PC para no chocar con otros PostgreSQL
     volumes:
       - cryptobot_pg_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U admin_bot -d cryptobot_db"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-admin_bot} -d ${POSTGRES_DB:-cryptobot_db}"]
       interval: 5s
       timeout: 5s
       retries: 10
 
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cryptobot_web
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-admin_bot}:${POSTGRES_PASSWORD:-bot_password_2026}@postgres:5432/${POSTGRES_DB:-cryptobot_db}?schema=public
+    ports:
+      - "3000:3000"
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cryptobot_worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-admin_bot}:${POSTGRES_PASSWORD:-bot_password_2026}@postgres:5432/${POSTGRES_DB:-cryptobot_db}?schema=public
+    command: ["npx", "tsx", "src/worker.ts"]
+
 volumes:
-  cryptobot_pg_data: null
+  cryptobot_pg_data:

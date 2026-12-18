@@ -2,15 +2,42 @@ import { PrismaClient } from '@prisma/client';
 import { marketData } from '../market/MarketData';
 import { paperAdapter } from '../adapters/PaperAdapter';
 import { liveAdapter } from '../adapters/LiveAdapter';
-import { ContextoBot, TradingAdapter } from '../types';
+import { ContextoBot, SaldoActivo, TradingAdapter } from '../types';
 import { riskManager } from './RiskManager';
+import { gridStrategy } from './GridStrategy';
 import { registrarLog } from '../utils/logger';
+import { strategyRouter } from './StrategyRouter';
+import { trendPredictor } from './TrendPredictor';
 
 const prisma = new PrismaClient();
 
+const ACTIVOS_EXCLUIDOS = new Set([
+  'USDT',
+  'USDC',
+  'FDUSD',
+  'TUSD',
+  'USDP',
+  'DAI',
+  'TRY',
+  'EUR',
+]);
+
+const VALOR_MINIMO_POSICION_USD = 5;
+
 export class ExecutorService {
+  private enProcesoVenta = new Set<string>();
+  private unsubscribePrecio: (() => void) | null = null;
+
   private getAdapter(bot: ContextoBot): TradingAdapter {
     return bot.modo === 'LIVE' ? liveAdapter : paperAdapter;
+  }
+
+  private resolverUseTestnetPorModo(modo: ContextoBot['modo']): boolean {
+    return modo === 'PAPER';
+  }
+
+  private resolverEntornoPorModo(modo: ContextoBot['modo']): 'PAPER' | 'MAINNET' {
+    return modo === 'PAPER' ? 'PAPER' : 'MAINNET';
   }
 
   private mapConfigToContext(config: {
@@ -18,6 +45,7 @@ export class ExecutorService {
     nombre: string;
     modo: ContextoBot['modo'];
     estado: ContextoBot['estado'];
+    estrategia: ContextoBot['estrategia'];
     capital_asignado: { toString(): string };
     max_posiciones: number;
     max_perdida_diaria_p: { toString(): string };
@@ -25,6 +53,10 @@ export class ExecutorService {
     comision_simulada_p: { toString(): string };
     timeframe: string;
     score_minimo: number;
+    grid_niveles: number;
+    grid_rango_pct: { toString(): string };
+    dca_caida_pct: { toString(): string };
+    dca_max_ordenes: number;
     ultimo_heartbeat: Date | null;
     ultima_vela_evaluada: Date | null;
   }): ContextoBot {
@@ -33,6 +65,7 @@ export class ExecutorService {
       nombre: config.nombre,
       modo: config.modo,
       estado: config.estado,
+      estrategia: config.estrategia,
       capitalAsignado: Number(config.capital_asignado),
       maxPosiciones: config.max_posiciones,
       maxPerdidaDiariaPct: Number(config.max_perdida_diaria_p),
@@ -40,6 +73,10 @@ export class ExecutorService {
       comisionSimuladaPct: Number(config.comision_simulada_p),
       timeframe: config.timeframe as ContextoBot['timeframe'],
       scoreMinimo: config.score_minimo,
+      gridNiveles: config.grid_niveles ?? 3,
+      gridRangoPct: Number(config.grid_rango_pct ?? 6),
+      dcaCaidaPct: Number(config.dca_caida_pct ?? -3),
+      dcaMaxOrdenes: config.dca_max_ordenes ?? 2,
       ultimoHeartbeat: config.ultimo_heartbeat,
       ultimaVelaEvaluada: config.ultima_vela_evaluada,
     };
@@ -52,14 +89,102 @@ export class ExecutorService {
   }
 
   /**
-   * Protocolo Crash Recovery: se ejecuta obligatoriamente al arrancar el worker.
+   * Monitor en tiempo real (Event-Driven): reacciona al instante a cada tick del WebSocket
+   * sin esperar al worker_heartbeat_ms.
    */
+  iniciarMonitorTiempoReal(botId: string): void {
+    if (this.unsubscribePrecio) {
+      this.unsubscribePrecio();
+      this.unsubscribePrecio = null;
+    }
+
+    this.unsubscribePrecio = marketData.onPrecio(async (simbolo, precioActual) => {
+      if (this.enProcesoVenta.has(simbolo)) return;
+
+      try {
+        const config = await prisma.botConfig.findUnique({ where: { id: botId } });
+        if (!config || config.estado !== 'ACTIVO') return;
+
+        const activo = simbolo.replace(/USDT$/, '').toUpperCase();
+        const entorno = this.resolverEntornoPorModo(config.modo);
+        const pos = await prisma.botPortafolioVirtual.findFirst({
+          where: { bot_id: botId, activo, entorno, saldo_disponible: { gt: 0 } },
+        });
+        if (!pos) return;
+
+        const precioEntrada = Number(pos.costo_promedio_entrada ?? 0);
+        if (precioEntrada <= 0) return;
+
+        const cantidad = Number(pos.saldo_disponible);
+        if (cantidad * precioActual < VALOR_MINIMO_POSICION_USD) return;
+
+        const roiPct = ((precioActual - precioEntrada) / precioEntrada) * 100;
+        const takeProfitPct = Number(config.take_profit_pct ?? 5);
+        const stopLossPct = Number(config.stop_loss_pct ?? -3);
+        const pisoVentaPct = Number(config.piso_venta_pct ?? -15);
+
+        const esTP = roiPct >= takeProfitPct;
+        const esSL = roiPct <= stopLossPct && roiPct >= pisoVentaPct;
+
+        if (!esTP && !esSL) return;
+
+        this.enProcesoVenta.add(simbolo);
+        try {
+          const bot = this.mapConfigToContext(config);
+          const adapter = this.getAdapter(bot);
+          const motivo = esTP
+            ? `TAKE PROFIT WS: +${roiPct.toFixed(2)}% >= +${takeProfitPct}%`
+            : `STOP LOSS WS: ${roiPct.toFixed(2)}% <= ${stopLossPct}%`;
+
+          await registrarLog(
+            botId,
+            'EXECUTOR',
+            esTP ? 'INFO' : 'WARN',
+            `[${simbolo}] ${motivo}. Vendiendo al instante @ $${precioActual.toFixed(4)}...`
+          );
+
+          const res = await adapter.ejecutarOrden({
+            botId,
+            clientOrderId: this.buildClientOrderId(botId, 'SELL', activo),
+            simbolo,
+            lado: 'SELL',
+            cantidad,
+            precioReferencia: precioActual,
+            motivoSenal: motivo,
+          });
+
+          await registrarLog(
+            botId,
+            'EXECUTOR',
+            res.ok ? 'SUCCESS' : 'ERROR',
+            `VENTA ${simbolo}: ${res.ok ? motivo : res.error}`
+          );
+        } finally {
+          this.enProcesoVenta.delete(simbolo);
+        }
+      } catch (err) {
+        await registrarLog(
+          botId,
+          'EXECUTOR',
+          'ERROR',
+          `Error en monitor WS para ${simbolo}: ${err instanceof Error ? err.message : 'Error desconocido'}`
+        );
+      }
+    });
+  }
+
   async reconciliarAlArrancar(botId: string): Promise<void> {
     const config = await prisma.botConfig.findUnique({ where: { id: botId } });
     if (!config) return;
 
     const bot = this.mapConfigToContext(config);
+    const useTestnet = this.resolverUseTestnetPorModo(bot.modo);
     const ahora = new Date();
+
+    marketData.reiniciarStream(useTestnet ? 'TESTNET' : 'LIVE');
+    if (bot.modo === 'LIVE') {
+      liveAdapter.reiniciarExchange('LIVE');
+    }
 
     if (bot.ultimoHeartbeat) {
       const minutosApagado = Math.round((ahora.getTime() - bot.ultimoHeartbeat.getTime()) / 60000);
@@ -73,7 +198,6 @@ export class ExecutorService {
       }
     }
 
-    // 1. Verificar órdenes que quedaron a medio camino ('ENVIANDO')
     const ordenesPendientes = await prisma.botOrden.findMany({
       where: { bot_id: bot.id, estado: 'ENVIANDO' },
     });
@@ -89,7 +213,6 @@ export class ExecutorService {
       }
     }
 
-    // 2. Comprobar si hubo un desplome brusco en BTC mientras estaba apagado
     const cb = await riskManager.verificarCircuitBreakerBTC(bot);
     if (!cb.permitido && cb.activarCircuitBreaker) {
       await registrarLog(
@@ -105,7 +228,6 @@ export class ExecutorService {
       return;
     }
 
-    // 3. Actualizar heartbeat tras reconciliación exitosa
     await prisma.botConfig.update({
       where: { id: bot.id },
       data: { ultimo_heartbeat: ahora },
@@ -114,37 +236,22 @@ export class ExecutorService {
     await registrarLog(bot.id, 'RECOVERY', 'SUCCESS', 'Reconciliación completada sin errores.');
   }
 
-  /**
-   * Ciclo principal del Executor:
-   * 1) Actualiza heartbeat
-   * 2) Vigila posiciones abiertas (Trailing Take Profit / Stop Loss / Piso de protección)
-   * 3) Evalúa candidatas de bot_watchlist para abrir nuevas posiciones
-   */
-  /**
-   * Reinicia el worker con el nuevo modo (TESTNET o LIVE)
-   */
   async reiniciarWorker(botId: string, nuevoModo: 'TESTNET' | 'LIVE'): Promise<void> {
     const config = await prisma.botConfig.findUnique({ where: { id: botId } });
     if (!config) return;
 
-    // 1. Reiniciar el stream de mercado
-    marketData.reiniciarStream(nuevoModo);
+    const modoEfectivo = nuevoModo === 'LIVE' ? 'LIVE' : 'TESTNET';
+    marketData.reiniciarStream(modoEfectivo);
+    if (modoEfectivo === 'LIVE') {
+      liveAdapter.reiniciarExchange('LIVE');
+    }
 
-    // 2. Reiniciar el exchange en modo LIVE
-    liveAdapter.reiniciarExchange(nuevoModo);
-
-    // 3. Actualizar el heartbeat para indicar reinicio
     await prisma.botConfig.update({
       where: { id: botId },
       data: { ultimo_heartbeat: new Date() },
     });
 
-    await registrarLog(
-      botId,
-      'EXECUTOR',
-      'INFO',
-      `Worker reiniciado con modo ${nuevoModo}.`
-    );
+    await registrarLog(botId, 'EXECUTOR', 'INFO', `Worker reiniciado con modo ${modoEfectivo}.`);
   }
 
   async ejecutarCiclo(botId: string): Promise<void> {
@@ -152,24 +259,39 @@ export class ExecutorService {
     if (!config) return;
 
     const bot = this.mapConfigToContext(config);
-    const useTestnet = Boolean(config.binance_testnet);
+    const useTestnet = this.resolverUseTestnetPorModo(bot.modo);
+    const entorno = this.resolverEntornoPorModo(bot.modo);
+    const velocidadMs = Math.max(5000, Number(config.worker_heartbeat_ms));
+
+    marketData.configurarVelocidadActualizacion({
+      frescuraStreamMs: velocidadMs,
+      ttlCacheMs: velocidadMs,
+    });
 
     await prisma.botConfig.update({
       where: { id: bot.id },
       data: { ultimo_heartbeat: new Date() },
     });
 
-    if (bot.estado !== 'ACTIVO') return;
+    if (bot.estado !== 'ACTIVO') {
+      await registrarLog(
+        bot.id,
+        'EXECUTOR',
+        'INFO',
+        `Ciclo omitido: bot en estado ${bot.estado} (modo ${bot.modo}, entorno ${entorno}).`
+      );
+      return;
+    }
 
     const takeProfitPct = Number(config.take_profit_pct ?? 5);
     const stopLossPct = Number(config.stop_loss_pct ?? -3);
     const pisoVentaPct = Number(config.piso_venta_pct ?? -15);
-    const trailingRetrocesoPct = -2.0; // Vende si cae 2% desde el pico una vez superado el takeProfitPct
+    const trailingRetrocesoPct = -0.5;
 
     const adapter = this.getAdapter(bot);
     const saldos = await adapter.obtenerTodosLosSaldos(bot.id);
-    const posicionesAbiertas = saldos.filter(
-      (s) => s.activo !== 'USDT' && s.disponible > 0
+    const posicionesCandidatas = saldos.filter(
+      (s) => !ACTIVOS_EXCLUIDOS.has(s.activo.toUpperCase()) && s.disponible > 0
     );
 
     const candidatas = await prisma.botWatchlist.findMany({
@@ -181,56 +303,148 @@ export class ExecutorService {
       take: 10,
     });
 
-    // Suscribir posiciones abiertas y candidatas al WebSocket stream antes de consultar precios
     marketData.suscribirPrecios(
       [
-        ...posicionesAbiertas.map((p) => `${p.activo}USDT`),
+        ...posicionesCandidatas.map((p) => `${p.activo.toUpperCase()}USDT`),
         ...candidatas.map((c) => c.simbolo),
       ],
       useTestnet
     );
 
-    // -------------------------------------------------------------
-    // PASO A: Gestionar salidas de posiciones abiertas
-    // -------------------------------------------------------------
-    for (const pos of posicionesAbiertas) {
-      const simbolo = `${pos.activo}USDT`;
+    const preciosActuales = new Map<string, number>();
+    const posicionesAbiertas: SaldoActivo[] = [];
+
+    for (const pos of posicionesCandidatas) {
+      const simbolo = `${pos.activo.toUpperCase()}USDT`;
+      let precioRef = pos.costoPromedioEntrada ?? 0;
+
       try {
-        const precioActual = await marketData.obtenerPrecioActual(simbolo, { useTestnet });
+        const precioMercado = await marketData.obtenerPrecioActual(simbolo, {
+          useTestnet,
+          ttlMs: 2000,
+          maxEdadStreamMs: 2000,
+        });
+        if (Number.isFinite(precioMercado) && precioMercado > 0) {
+          preciosActuales.set(simbolo, precioMercado);
+          precioRef = precioMercado;
+        }
+      } catch {
+        // Mantiene costoPromedioEntrada si no hay precio disponible
+      }
+
+      const valorEstimadoUsd = pos.disponible * precioRef;
+      if (valorEstimadoUsd >= VALOR_MINIMO_POSICION_USD) {
+        posicionesAbiertas.push(pos);
+      }
+    }
+
+    // PASO A: Gestionar posiciones abiertas (Salidas TP fijo / Stop Loss / DCA)
+    for (const pos of posicionesAbiertas) {
+      const activo = pos.activo.toUpperCase();
+      const simbolo = `${activo}USDT`;
+      if (this.enProcesoVenta.has(simbolo)) continue;
+
+      try {
+        const precioActual =
+          preciosActuales.get(simbolo) ??
+          (await marketData.obtenerPrecioActual(simbolo, {
+            useTestnet,
+            ttlMs: 2000,
+            maxEdadStreamMs: 2000,
+          }));
         const maxPrevio = pos.maxPrecioAlcanzado ?? 0;
         const maxPrecio = Math.max(maxPrevio, precioActual);
 
         if (precioActual > maxPrevio) {
-          await prisma.botPortafolioVirtual.upsert({
-            where: { bot_id_activo: { bot_id: bot.id, activo: pos.activo } },
-            create: {
-              bot_id: bot.id,
-              activo: pos.activo,
-              saldo_disponible: pos.disponible,
-              costo_promedio_entrada: pos.costoPromedioEntrada ?? precioActual,
-              max_precio_alcanzado: precioActual,
-            },
-            update: { max_precio_alcanzado: precioActual },
+          await prisma.botPortafolioVirtual.updateMany({
+            where: { bot_id: bot.id, activo, entorno },
+            data: { max_precio_alcanzado: precioActual },
           });
         }
 
         const precioEntrada = pos.costoPromedioEntrada ?? 0;
         const roiPct =
           precioEntrada > 0 ? ((precioActual - precioEntrada) / precioEntrada) * 100 : 0;
-        const maxRoiPct =
-          precioEntrada > 0 ? ((maxPrecio - precioEntrada) / precioEntrada) * 100 : 0;
-        const retrocesoDesdeMaxPct =
-          maxPrecio > 0 ? ((precioActual - maxPrecio) / maxPrecio) * 100 : 0;
+
+        // Log de proximidad a Take Profit / Stop Loss para diagnóstico en tiempo real
+        if (precioEntrada > 0) {
+          const cercaTP = roiPct >= takeProfitPct * 0.7 && roiPct < takeProfitPct;
+          const cercaSL = roiPct <= stopLossPct * 0.7 && roiPct > stopLossPct;
+
+          if (cercaTP) {
+            await registrarLog(
+              bot.id,
+              'EXECUTOR',
+              'INFO',
+              `[${simbolo}] ACERCÁNDOSE A TAKE PROFIT: ROI ${roiPct.toFixed(2)}% (meta +${takeProfitPct}%). Entrada $${precioEntrada.toFixed(4)} → Actual $${precioActual.toFixed(4)}`
+            );
+          } else if (cercaSL) {
+            await registrarLog(
+              bot.id,
+              'EXECUTOR',
+              'WARN',
+              `[${simbolo}] ACERCÁNDOSE A STOP LOSS: ROI ${roiPct.toFixed(2)}% (límite ${stopLossPct}%). Entrada $${precioEntrada.toFixed(4)} → Actual $${precioActual.toFixed(4)}`
+            );
+          }
+        }
+
+        // Recompra DCA automática si la estrategia es DCA o AUTO y cae lo suficiente
+        if (
+          (bot.estrategia === 'DCA' || bot.estrategia === 'AUTO') &&
+          precioEntrada > 0 &&
+          roiPct <= bot.dcaCaidaPct &&
+          roiPct > pisoVentaPct
+        ) {
+          const ordenesDcaHoy = await prisma.botOrden.count({
+            where: {
+              bot_id: bot.id,
+              simbolo,
+              lado: 'BUY',
+              estado: 'EJECUTADA',
+              motivo_senal: { contains: 'DCA' },
+            },
+          });
+
+          if (ordenesDcaHoy < bot.dcaMaxOrdenes) {
+            const saldoUsdtDca = await adapter.obtenerSaldo(bot.id, 'USDT');
+            const montoDca = Math.min(6.5, saldoUsdtDca.disponible);
+            if (montoDca >= 5.5) {
+              const clientOrderId = this.buildClientOrderId(bot.id, 'BUY', activo);
+              const compraDca = await adapter.ejecutarOrden({
+                botId: bot.id,
+                clientOrderId,
+                simbolo,
+                lado: 'BUY',
+                montoUsdt: montoDca,
+                precioReferencia: precioActual,
+                motivoSenal: `DCA Escalonado #${ordenesDcaHoy + 1}: caída ${roiPct.toFixed(2)}% <= ${bot.dcaCaidaPct}%`,
+              });
+              await registrarLog(
+                bot.id,
+                'EXECUTOR',
+                compraDca.ok ? 'SUCCESS' : 'ERROR',
+                `DCA ${simbolo}: ${compraDca.ok ? `recompra $${montoDca.toFixed(2)} @ $${precioActual}` : compraDca.error}`
+              );
+              continue;
+            }
+          }
+        }
 
         const caidaExtrema = precioEntrada > 0 && roiPct < pisoVentaPct;
 
         let debeVender = false;
         let motivoSalida = '';
 
-        // 1. Trailing Take Profit: deja correr subidas fuertes y asegura ganancia al retroceder 2% desde el pico
-        if (precioEntrada > 0 && maxRoiPct >= takeProfitPct && retrocesoDesdeMaxPct <= trailingRetrocesoPct) {
+        // 1. Take Profit directo: vende en cuanto alcanza o supera el % configurado
+        if (precioEntrada > 0 && roiPct >= takeProfitPct) {
           debeVender = true;
-          motivoSalida = `TRAILING TP: Máx +${maxRoiPct.toFixed(2)}%, venta en +${roiPct.toFixed(2)}% (retroceso ${retrocesoDesdeMaxPct.toFixed(2)}%)`;
+          motivoSalida = `TAKE PROFIT alcanzado: +${roiPct.toFixed(2)}% >= +${takeProfitPct}%`;
+          await registrarLog(
+            bot.id,
+            'EXECUTOR',
+            'INFO',
+            `[${simbolo}] TAKE PROFIT DISPARADO (+${roiPct.toFixed(2)}% >= +${takeProfitPct}%). Iniciando VENTA @ $${precioActual.toFixed(4)}...`
+          );
         } else if (caidaExtrema) {
           await registrarLog(
             bot.id,
@@ -241,35 +455,55 @@ export class ExecutorService {
         } else if (precioEntrada > 0 && roiPct <= stopLossPct) {
           debeVender = true;
           motivoSalida = `STOP LOSS proporcional: ${roiPct.toFixed(2)}% <= ${stopLossPct}%`;
+          await registrarLog(
+            bot.id,
+            'EXECUTOR',
+            'WARN',
+            `[${simbolo}] STOP LOSS DISPARADO (${roiPct.toFixed(2)}% <= ${stopLossPct}%). Iniciando VENTA @ $${precioActual.toFixed(4)}...`
+          );
         } else {
           const salida = riskManager.evaluarSalidaPosicion({
             precioEntrada: precioEntrada > 0 ? precioEntrada : precioActual,
             precioActual,
             maxPrecioAlcanzado: maxPrecio,
+            trailingActivationPct: takeProfitPct,
+            trailingDistancePct: Math.abs(trailingRetrocesoPct),
+            stopLossPct: Math.abs(stopLossPct),
           });
           if (salida.vender) {
             debeVender = true;
             motivoSalida = salida.motivo;
+            await registrarLog(
+              bot.id,
+              'EXECUTOR',
+              'INFO',
+              `[${simbolo}] SALIDA POR RISK MANAGER: ${salida.motivo}. Iniciando VENTA @ $${precioActual.toFixed(4)}...`
+            );
           }
         }
 
         if (debeVender) {
-          const clientOrderId = this.buildClientOrderId(bot.id, 'SELL', pos.activo);
-          const result = await adapter.ejecutarOrden({
-            botId: bot.id,
-            clientOrderId,
-            simbolo,
-            lado: 'SELL',
-            cantidad: pos.disponible,
-            precioReferencia: precioActual,
-            motivoSenal: motivoSalida,
-          });
-          await registrarLog(
-            bot.id,
-            'EXECUTOR',
-            result.ok ? 'SUCCESS' : 'ERROR',
-            `VENTA ${simbolo}: ${result.ok ? motivoSalida : result.error}`
-          );
+          this.enProcesoVenta.add(simbolo);
+          try {
+            const clientOrderId = this.buildClientOrderId(bot.id, 'SELL', activo);
+            const result = await adapter.ejecutarOrden({
+              botId: bot.id,
+              clientOrderId,
+              simbolo,
+              lado: 'SELL',
+              cantidad: pos.disponible,
+              precioReferencia: precioActual,
+              motivoSenal: motivoSalida,
+            });
+            await registrarLog(
+              bot.id,
+              'EXECUTOR',
+              result.ok ? 'SUCCESS' : 'ERROR',
+              `VENTA ${simbolo}: ${result.ok ? motivoSalida : result.error}`
+            );
+          } finally {
+            this.enProcesoVenta.delete(simbolo);
+          }
         }
       } catch (err) {
         await registrarLog(
@@ -281,9 +515,7 @@ export class ExecutorService {
       }
     }
 
-    // -------------------------------------------------------------
-    // PASO B: Buscar nuevas entradas desde bot_watchlist (CANDIDATA)
-    // -------------------------------------------------------------
+    // PASO B: Diagnóstico, predicción pre-compra Pro (MTF + Régimen + OBI), estrategia y compra
     const riesgo = await riskManager.puedeAbrirPosicion(bot, posicionesAbiertas.length);
     if (!riesgo.permitido) {
       if (riesgo.activarCircuitBreaker) {
@@ -292,38 +524,177 @@ export class ExecutorService {
           data: { estado: 'CIRCUIT_BREAKER' },
         });
       }
-      return;
-    }
-
-    const saldoUsdt = await adapter.obtenerSaldo(bot.id, 'USDT');
-    const montoPorPosicion = bot.capitalAsignado / bot.maxPosiciones;
-    const minimoSeguro = 6.5;
-
-    if (saldoUsdt.disponible < Math.max(Math.min(montoPorPosicion, 10), minimoSeguro)) {
       await registrarLog(
         bot.id,
         'EXECUTOR',
         'WARN',
-        `Saldo USDT insuficiente ($${saldoUsdt.disponible.toFixed(2)}) para abrir posición segura (mín. $${minimoSeguro.toFixed(2)}).`
+        `Compra no permitida (${entorno}): ${riesgo.motivo} | Posiciones abiertas: ${posicionesAbiertas.length}/${bot.maxPosiciones}.`
       );
       return;
     }
 
-    const activosAbiertos = new Set(posicionesAbiertas.map((p) => `${p.activo}USDT`));
+    const saldoUsdt = await adapter.obtenerSaldo(bot.id, 'USDT');
+    const slotsLibres = Math.max(1, bot.maxPosiciones - posicionesAbiertas.length);
+
+    // En LIVE asigna según el USDT real disponible en Binance; en PAPER respeta el capitalAsignado de BD
+    const baseCapital =
+      bot.modo === 'LIVE'
+        ? saldoUsdt.disponible
+        : Math.min(bot.capitalAsignado, saldoUsdt.disponible);
+
+    const montoPorPosicion = baseCapital / slotsLibres;
+    const minimoSeguro = 6.5;
+    const saldoMinimoRequerido = Math.max(Math.min(montoPorPosicion, 10), minimoSeguro);
+    const toleranciaRedondeo = 0.02;
+
+    if (saldoUsdt.disponible + toleranciaRedondeo < saldoMinimoRequerido) {
+      await registrarLog(
+        bot.id,
+        'EXECUTOR',
+        'WARN',
+        `Sin compra (${entorno}): saldo USDT $${saldoUsdt.disponible.toFixed(2)} < requerido $${saldoMinimoRequerido.toFixed(2)} (asignado $${montoPorPosicion.toFixed(2)}/pos).`
+      );
+      return;
+    }
+
+    const activosAbiertos = new Set(posicionesAbiertas.map((p) => `${p.activo.toUpperCase()}USDT`));
     const mejor = candidatas.find((c) => !activosAbiertos.has(c.simbolo));
     if (!mejor) {
       await registrarLog(
         bot.id,
         'EXECUTOR',
         'INFO',
-        `Sin candidatas >= ${bot.scoreMinimo} pts disponibles. Bot esperando oportunidad...`
+        `Sin compra (${entorno}): ${candidatas.length} candidatas con score >= ${bot.scoreMinimo}, pero ninguna libre.`
       );
       return;
     }
 
-    const precioActual = await marketData.obtenerPrecioActual(mejor.simbolo, { useTestnet });
+    const precioActual = await marketData.obtenerPrecioActual(mejor.simbolo, {
+      useTestnet,
+      ttlMs: velocidadMs,
+      maxEdadStreamMs: velocidadMs,
+    });
+
+    // PREDICCIÓN PRO (MTF + Régimen + Order Book Imbalance)
+    const timeframeMayor =
+      bot.timeframe === '1h' || bot.timeframe === '4h' ? '4h' : '1h';
+
+    const [velasCortas, velasMayores, libro] = await Promise.all([
+      marketData.obtenerVelas(mejor.simbolo, bot.timeframe, 60, {
+        useTestnet,
+        ttlMs: velocidadMs,
+      }),
+      marketData.obtenerVelas(mejor.simbolo, timeframeMayor, 60, {
+        useTestnet,
+        ttlMs: Math.max(velocidadMs, 60_000),
+      }),
+      marketData.obtenerOrderBookImbalance(mejor.simbolo, {
+        useTestnet: false, // Liquidez real pública de Binance
+        limit: 20,
+        ttlMs: Math.max(velocidadMs, 10_000),
+      }),
+    ]);
+
+    const prediccion = trendPredictor.evaluar({
+      velasCortas,
+      velasMayores,
+      precioActual,
+      obi: libro.obi,
+      takeProfitBasePct: takeProfitPct,
+      stopLossBasePct: stopLossPct,
+      probabilidadMinima: 55,
+    });
+
+    await registrarLog(
+      bot.id,
+      'EXECUTOR',
+      prediccion.permitirCompra ? 'INFO' : 'WARN',
+      `[${mejor.simbolo}] ${prediccion.reglaFormada} | ${prediccion.motivos.join(' · ')}`
+    );
+
+    if (!prediccion.permitirCompra) {
+      return;
+    }
+
+    // El StrategyRouter elige la mejor estrategia para esta moneda
+    const decision = await strategyRouter.decidirEstrategia({
+      bot,
+      simbolo: mejor.simbolo,
+      useTestnet,
+    });
+
+    await registrarLog(
+      bot.id,
+      'EXECUTOR',
+      'INFO',
+      `Estrategia elegida para ${mejor.simbolo}: [${decision.estrategiaElegida}] — ${decision.motivo}`
+    );
+
+    if (decision.estrategiaElegida === 'GRID') {
+      const niveles = await gridStrategy.asegurarNivelesEnBD({
+        bot,
+        simbolo: mejor.simbolo,
+        entorno,
+        precioActual,
+        capitalParaSimbolo: Math.min(montoPorPosicion, saldoUsdt.disponible),
+        soporte: decision.soporte,
+        resistencia: decision.resistencia,
+      });
+
+      const nivelCompra = niveles.find(
+        (n) => n.estado === 'ESPERANDO_COMPRA' && precioActual <= Number(n.precio_compra)
+      );
+
+      if (!nivelCompra) {
+        await registrarLog(
+          bot.id,
+          'EXECUTOR',
+          'INFO',
+          `GRID ${mejor.simbolo}: esperando precio en zona de compra (actual $${precioActual}).`
+        );
+        return;
+      }
+
+      const montoGrid = Math.min(Number(nivelCompra.monto_usdt), saldoUsdt.disponible);
+      const clientOrderId = this.buildClientOrderId(bot.id, 'BUY', mejor.simbolo);
+      const compraGrid = await adapter.ejecutarOrden({
+        botId: bot.id,
+        clientOrderId,
+        simbolo: mejor.simbolo,
+        lado: 'BUY',
+        montoUsdt: montoGrid,
+        precioReferencia: precioActual,
+        motivoSenal: `GRID Nivel ${nivelCompra.nivel} @ $${precioActual} | ${prediccion.reglaFormada}`,
+      });
+
+      if (compraGrid.ok) {
+        await prisma.botGridNivel.update({
+          where: { id: nivelCompra.id },
+          data: {
+            estado: 'COMPRADO',
+            cantidad: compraGrid.cantidad,
+          },
+        });
+        await registrarLog(
+          bot.id,
+          'EXECUTOR',
+          'SUCCESS',
+          `GRID COMPRA ${mejor.simbolo} Nivel ${nivelCompra.nivel}: $${montoGrid.toFixed(2)} @ $${precioActual}`
+        );
+      }
+      return;
+    }
+
+    // BREAKOUT o DCA entrada inicial
     const montoInvertir = Math.min(Math.max(montoPorPosicion, minimoSeguro), saldoUsdt.disponible);
     const clientOrderId = this.buildClientOrderId(bot.id, 'BUY', mejor.simbolo);
+
+    await registrarLog(
+      bot.id,
+      'EXECUTOR',
+      'INFO',
+      `Enviando COMPRA ${mejor.simbolo} (${entorno} | ${decision.estrategiaElegida}) por $${montoInvertir.toFixed(2)} @ $${precioActual} (score ${mejor.score}, prob. ${prediccion.probabilidadPct}%, OBI ${(libro.obi * 100).toFixed(1)}%).`
+    );
 
     const compra = await adapter.ejecutarOrden({
       botId: bot.id,
@@ -332,26 +703,28 @@ export class ExecutorService {
       lado: 'BUY',
       montoUsdt: montoInvertir,
       precioReferencia: precioActual,
-      motivoSenal: `Score ${mejor.score}: ${mejor.motivo ?? 'Candidata Scanner'}`,
+      motivoSenal: `[${decision.estrategiaElegida}] Score ${mejor.score} | ${prediccion.reglaFormada}`,
     });
 
     if (compra.ok) {
-      await prisma.botWatchlist.update({
-        where: { id: mejor.id },
+      await prisma.botWatchlist.updateMany({
+        where: {
+          OR: [{ id: mejor.id }, { simbolo: mejor.simbolo }],
+        },
         data: { estado: 'OPERADA' },
       });
       await registrarLog(
         bot.id,
         'EXECUTOR',
         'SUCCESS',
-        `COMPRA ${mejor.simbolo} por $${montoInvertir.toFixed(2)} @ $${precioActual}`
+        `COMPRA ${mejor.simbolo} (${decision.estrategiaElegida}) ejecutada: $${montoInvertir.toFixed(2)} @ $${precioActual}`
       );
     } else {
       await registrarLog(
         bot.id,
         'EXECUTOR',
         'ERROR',
-        `Error comprando ${mejor.simbolo}: ${compra.error}`
+        `Error comprando ${mejor.simbolo} (${entorno}): ${compra.error}`
       );
     }
   }

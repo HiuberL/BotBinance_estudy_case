@@ -16,6 +16,11 @@ export function BotConfigPanel({ bot, onGuardado }: Props) {
   const [error, setError] = useState('');
 
   const [form, setForm] = useState({
+    estrategia: bot.estrategia,
+    gridNiveles: String(bot.gridNiveles),
+    gridRangoPct: String(bot.gridRangoPct),
+    dcaCaidaPct: String(bot.dcaCaidaPct),
+    dcaMaxOrdenes: String(bot.dcaMaxOrdenes),
     scannerIntervalMs: String(bot.scannerIntervalMs),
     workerHeartbeatMs: String(bot.workerHeartbeatMs),
     marketCapTtlMs: String(bot.marketCapTtlMs),
@@ -32,7 +37,6 @@ export function BotConfigPanel({ bot, onGuardado }: Props) {
     maxPerdidaDiariaPct: String(bot.maxPerdidaDiariaPct),
     circuitBreakerPct: String(bot.circuitBreakerPct),
     pisoVentaPct: String(bot.pisoVentaPct),
-    binanceTestnet: bot.binanceTestnet,
   });
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -43,6 +47,11 @@ export function BotConfigPanel({ bot, onGuardado }: Props) {
 
     try {
       await actualizarConfigBot(bot.id, {
+        estrategia: form.estrategia,
+        gridNiveles: Number(form.gridNiveles),
+        gridRangoPct: Number(form.gridRangoPct),
+        dcaCaidaPct: Number(form.dcaCaidaPct),
+        dcaMaxOrdenes: Number(form.dcaMaxOrdenes),
         scannerIntervalMs: Number(form.scannerIntervalMs),
         workerHeartbeatMs: Number(form.workerHeartbeatMs),
         marketCapTtlMs: Number(form.marketCapTtlMs),
@@ -59,7 +68,7 @@ export function BotConfigPanel({ bot, onGuardado }: Props) {
         maxPerdidaDiariaPct: Number(form.maxPerdidaDiariaPct),
         circuitBreakerPct: Number(form.circuitBreakerPct),
         pisoVentaPct: Number(form.pisoVentaPct),
-        binanceTestnet: form.binanceTestnet
+        binanceTestnet: bot.modo === 'PAPER',
       });
       setMensaje('Configuración guardada en base de datos.');
       await onGuardado();
@@ -76,7 +85,7 @@ export function BotConfigPanel({ bot, onGuardado }: Props) {
         <div>
           <p className={styles.kpiLabel}>CONFIGURACIÓN COMPLETA DEL BOT (BASE DE DATOS)</p>
           <p className={styles.configLabel}>
-            Edita todos los parámetros del Scanner, Executor, Take Profit/Stop Loss e intervalos en vivo sin tocar el .env.
+            Edita todos los parámetros de Estrategia (AUTO / GRID / DCA / BREAKOUT), Scanner, Executor, Take Profit/Stop Loss e intervalos en vivo sin tocar el .env.
           </p>
         </div>
 
@@ -92,6 +101,75 @@ export function BotConfigPanel({ bot, onGuardado }: Props) {
       {abierto && (
         <form onSubmit={handleSubmit} className={styles.configFormStack}>
           <div className={styles.configGrid}>
+            <label className={styles.configLabel}>
+              Estrategia
+              <select
+                value={form.estrategia}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    estrategia: e.target.value as typeof form.estrategia,
+                  })
+                }
+                className={styles.configInput}
+              >
+                <option value="AUTO">AUTO (Inteligente)</option>
+                <option value="GRID">GRID (Rangos / Lateral)</option>
+                <option value="DCA">DCA (Escalonado)</option>
+                <option value="BREAKOUT">BREAKOUT (Tendencia)</option>
+              </select>
+            </label>
+
+            <label className={styles.configLabel}>
+              Grid Niveles (2–10)
+              <input
+                type="number"
+                min="2"
+                max="10"
+                step="1"
+                value={form.gridNiveles}
+                onChange={(e) => setForm({ ...form, gridNiveles: e.target.value })}
+                className={styles.configInput}
+              />
+            </label>
+
+            <label className={styles.configLabel}>
+              Grid Rango (%)
+              <input
+                type="number"
+                min="1"
+                step="0.5"
+                value={form.gridRangoPct}
+                onChange={(e) => setForm({ ...form, gridRangoPct: e.target.value })}
+                className={styles.configInput}
+              />
+            </label>
+
+            <label className={styles.configLabel}>
+              DCA Caída (%)
+              <input
+                type="number"
+                max="-0.5"
+                step="0.5"
+                value={form.dcaCaidaPct}
+                onChange={(e) => setForm({ ...form, dcaCaidaPct: e.target.value })}
+                className={styles.configInput}
+              />
+            </label>
+
+            <label className={styles.configLabel}>
+              DCA Máx. Órdenes (1–5)
+              <input
+                type="number"
+                min="1"
+                max="5"
+                step="1"
+                value={form.dcaMaxOrdenes}
+                onChange={(e) => setForm({ ...form, dcaMaxOrdenes: e.target.value })}
+                className={styles.configInput}
+              />
+            </label>
+
             <label className={styles.configLabel}>
               Scanner Interval (ms)
               <input
@@ -270,24 +348,17 @@ export function BotConfigPanel({ bot, onGuardado }: Props) {
                 className={styles.configInput}
               />
             </label>
+
             <label className={`${styles.configField} ${styles.configLabel}`}>
-            No vender si pérdida &lt; (%)
-            <input
+              No vender si pérdida &lt; (%)
+              <input
                 type="number"
                 step="0.5"
                 max="-0.1"
                 value={form.pisoVentaPct}
                 onChange={(e) => setForm({ ...form, pisoVentaPct: e.target.value })}
                 className={styles.configInput}
-            />
-            </label>
-            <label className={styles.checkboxLabel} style={{ alignSelf: 'end', paddingBottom: '0.5rem' }}>
-              <input
-                type="checkbox"
-                checked={form.binanceTestnet}
-                onChange={(e) => setForm({ ...form, binanceTestnet: e.target.checked })}
               />
-              Usar Binance Testnet
             </label>
           </div>
 

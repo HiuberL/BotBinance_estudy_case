@@ -26,16 +26,21 @@ export class RiskManager {
       const velaAnterior = velasBTC[velasBTC.length - 2];
       const velaActual = velasBTC[velasBTC.length - 1];
 
-      const cambioPct = new Decimal(velaActual.close)
-        .minus(velaAnterior.open)
-        .div(velaAnterior.open)
-        .mul(100);
+      const openPrev = new Decimal(velaAnterior.open);
+      const closeActual = new Decimal(velaActual.close);
 
-      if (cambioPct.lte(-Math.abs(bot.circuitBreakerPct))) {
+      if (!openPrev.isFinite() || openPrev.lte(0) || !closeActual.isFinite()) {
+        return { permitido: true, motivo: 'Datos de vela BTC inválidos; se mantiene estado actual' };
+      }
+
+      const cambioPct = closeActual.minus(openPrev).div(openPrev).mul(100);
+      const limiteCaida = new Decimal(Math.abs(bot.circuitBreakerPct)).neg();
+
+      if (cambioPct.lte(limiteCaida)) {
         return {
           permitido: false,
           activarCircuitBreaker: true,
-          motivo: `Circuit Breaker: BTC cayó ${cambioPct.toFixed(2)}% (límite -${bot.circuitBreakerPct}%)`,
+          motivo: `Circuit Breaker: BTC cayó ${cambioPct.toFixed(2)}% (límite ${limiteCaida.toFixed(2)}%)`,
         };
       }
 
@@ -69,7 +74,7 @@ export class RiskManager {
     );
 
     const limitePerdidaUsd = new Decimal(bot.capitalAsignado)
-      .mul(bot.maxPerdidaDiariaPct)
+      .mul(Math.abs(bot.maxPerdidaDiariaPct))
       .div(100)
       .neg();
 
@@ -112,31 +117,34 @@ export class RiskManager {
 
   /**
    * Evalúa si una posición abierta debe venderse por Take Profit (Trailing Stop) o Stop-Loss.
-   * No vende por pánico si el mercado tuvo una mecha rápida y se activó el Circuit Breaker.
    */
   evaluarSalidaPosicion(params: {
     precioEntrada: number;
     precioActual: number;
     maxPrecioAlcanzado: number;
-    trailingActivationPct?: number; // Activa Trailing al subir +4%
-    trailingDistancePct?: number;   // Vende si retrocede 1.5% desde el pico
-    stopLossPct?: number;           // Stop-Loss estructurado -3%
+    trailingActivationPct?: number;
+    trailingDistancePct?: number;
+    stopLossPct?: number;
   }): { vender: boolean; motivo: string } {
     const entrada = new Decimal(params.precioEntrada);
     const actual = new Decimal(params.precioActual);
     const pico = Decimal.max(params.maxPrecioAlcanzado, params.precioActual);
 
-    if (entrada.lte(0)) return { vender: false, motivo: '' };
+    if (!entrada.isFinite() || entrada.lte(0) || !actual.isFinite() || actual.lte(0)) {
+      return { vender: false, motivo: '' };
+    }
 
     const gananciaActualPct = actual.minus(entrada).div(entrada).mul(100);
     const gananciaPicoPct = pico.minus(entrada).div(entrada).mul(100);
-    const retrocesoDesdePicoPct = pico.minus(actual).div(pico).mul(100);
+    const retrocesoDesdePicoPct = pico.gt(0)
+      ? pico.minus(actual).div(pico).mul(100)
+      : new Decimal(0);
 
-    const trailingAct = params.trailingActivationPct ?? 4.0;
-    const trailingDist = params.trailingDistancePct ?? 1.5;
-    const stopLoss = params.stopLossPct ?? 3.0;
+    const trailingAct = Math.abs(params.trailingActivationPct ?? 4.0);
+    const trailingDist = Math.abs(params.trailingDistancePct ?? 1.5);
+    const stopLoss = Math.abs(params.stopLossPct ?? 3.0);
 
-    // 1. Trailing Stop (asegura ganancia si ya subió +4% y retrocede 1.5% desde el máximo)
+    // 1. Trailing Stop (asegura ganancia si ya alcanzó el umbral y retrocede desde el máximo)
     if (gananciaPicoPct.gte(trailingAct) && retrocesoDesdePicoPct.gte(trailingDist)) {
       return {
         vender: true,
@@ -144,8 +152,8 @@ export class RiskManager {
       };
     }
 
-    // 2. Stop-Loss estructurado (corta pérdida si cae >= -3%)
-    if (gananciaActualPct.lte(-Math.abs(stopLoss))) {
+    // 2. Stop-Loss estructurado (corta pérdida si cae >= límite configurado)
+    if (gananciaActualPct.lte(-stopLoss)) {
       return {
         vender: true,
         motivo: `Stop-Loss ejecutado: ${gananciaActualPct.toFixed(2)}% (límite -${stopLoss}%)`,

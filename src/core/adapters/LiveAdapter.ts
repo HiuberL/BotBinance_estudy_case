@@ -1,10 +1,11 @@
 import ccxt, { type Exchange } from 'ccxt';
-import { PrismaClient, ModoTrading } from '@prisma/client';
+import { PrismaClient, ModoTrading, EntornoPortafolio } from '@prisma/client';
 import Decimal from 'decimal.js';
 import { ENV } from '../config/env';
 import { OrdenRequest, OrdenResult, SaldoActivo, TradingAdapter } from '../types';
 
 const prisma = new PrismaClient();
+const POLVO_MINIMO_ACTIVO = new Decimal('1e-8');
 
 type BalanceEntry = {
   free?: number | string;
@@ -16,103 +17,60 @@ type BalanceMap = Record<string, BalanceEntry | unknown>;
 
 export class LiveAdapter implements TradingAdapter {
   readonly modo: ModoTrading = 'LIVE';
-  private exchangesByMode = new Map<boolean, Exchange>();
-  private marketsLoadedByMode = new Map<boolean, number>();
-  private balanceCacheByMode = new Map<boolean, { balance: BalanceMap; actualizadoEn: number }>();
+  private exchange: Exchange | null = null;
+  private marketsLoadedAt = 0;
+  private balanceCache: { balance: BalanceMap; actualizadoEn: number } | null = null;
   private readonly ttlBalanceMs = 10_000;
   private readonly ttlMarketsMs = 10 * 60 * 1000;
-  private readonly margenEjecucionPct = new Decimal('0.0015'); // 0.15%
+  private readonly margenEjecucionPct = new Decimal('0.0015');
+  private readonly entornoMainnet: EntornoPortafolio = 'MAINNET';
 
-  private getCredentials(useTestnet: boolean): { apiKey: string; secret: string } {
-    if (useTestnet) {
-      return {
-        apiKey: ENV.BINANCE_API_KEY_TESTNET || ENV.BINANCE_API_KEY,
-        secret: ENV.BINANCE_API_SECRET_TESTNET || ENV.BINANCE_API_SECRET,
-      };
-    }
-
+  private getCredentials(): { apiKey: string; secret: string } {
     return {
       apiKey: ENV.BINANCE_API_KEY,
       secret: ENV.BINANCE_API_SECRET,
     };
   }
 
-  private getExchange(useTestnet: boolean): Exchange {
-    const existing = this.exchangesByMode.get(useTestnet);
-    if (existing) {
-      return existing;
-    }
+  private getExchange(): Exchange {
+    if (this.exchange) return this.exchange;
 
-    const { apiKey, secret } = this.getCredentials(useTestnet);
-
-    const exchange = new ccxt.binance({
+    const { apiKey, secret } = this.getCredentials();
+    this.exchange = new ccxt.binance({
       apiKey,
       secret,
       enableRateLimit: true,
-      options: {
-        defaultType: 'spot', // SOLO Spot (sin futuros ni apalancamiento)
-      },
+      options: { defaultType: 'spot' },
     });
 
-    if (useTestnet) {
-      exchange.setSandboxMode(true);
-    }
-
-    this.exchangesByMode.set(useTestnet, exchange);
-    return exchange;
+    return this.exchange;
   }
 
-  private async ensureMarketsLoaded(exchange: Exchange, useTestnet: boolean): Promise<void> {
+  private async ensureMarketsLoaded(exchange: Exchange): Promise<void> {
     const ahora = Date.now();
-    const loadedAt = this.marketsLoadedByMode.get(useTestnet) ?? 0;
-    if (ahora - loadedAt <= this.ttlMarketsMs) {
-      return;
-    }
+    if (ahora - this.marketsLoadedAt <= this.ttlMarketsMs) return;
     await exchange.loadMarkets();
-    this.marketsLoadedByMode.set(useTestnet, Date.now());
+    this.marketsLoadedAt = Date.now();
   }
 
-  private async getCachedBalance(exchange: Exchange, useTestnet: boolean): Promise<BalanceMap> {
+  private async getCachedBalance(exchange: Exchange): Promise<BalanceMap> {
     const ahora = Date.now();
-    const cached = this.balanceCacheByMode.get(useTestnet);
-    if (cached && ahora - cached.actualizadoEn <= this.ttlBalanceMs) {
-      return cached.balance;
+    if (this.balanceCache && ahora - this.balanceCache.actualizadoEn <= this.ttlBalanceMs) {
+      return this.balanceCache.balance;
     }
-
     const balance = (await exchange.fetchBalance()) as unknown as BalanceMap;
-    this.balanceCacheByMode.set(useTestnet, { balance, actualizadoEn: ahora });
+    this.balanceCache = { balance, actualizadoEn: ahora };
     return balance;
   }
 
-  private invalidarCacheBalance(useTestnet?: boolean): void {
-    if (useTestnet === undefined) {
-      this.balanceCacheByMode.clear();
-      return;
-    }
-    this.balanceCacheByMode.delete(useTestnet);
+  private invalidarCacheBalance(): void {
+    this.balanceCache = null;
   }
 
-  /**
-   * Reinicia el exchange con el modo especificado (TESTNET o LIVE)
-   */
-  reiniciarExchange(modo: 'TESTNET' | 'LIVE'): void {
-    const useTestnet = modo === 'TESTNET';
-    this.exchangesByMode.clear();
-    this.marketsLoadedByMode.clear();
-    this.balanceCacheByMode.clear();
-  }
-
-  private async resolveUseTestnet(botId?: string): Promise<boolean> {
-    if (!botId) {
-      return Boolean(ENV.BINANCE_TESTNET_ENABLED);
-    }
-
-    const config = await prisma.botConfig.findUnique({
-      where: { id: botId },
-      select: { binance_testnet: true },
-    });
-
-    return config ? Boolean(config.binance_testnet) : Boolean(ENV.BINANCE_TESTNET_ENABLED);
+  reiniciarExchange(_modo?: 'TESTNET' | 'LIVE'): void {
+    this.exchange = null;
+    this.marketsLoadedAt = 0;
+    this.balanceCache = null;
   }
 
   private toCcxtSymbol(simbolo: string): string {
@@ -122,50 +80,71 @@ export class LiveAdapter implements TradingAdapter {
   }
 
   async obtenerSaldo(botId: string, activo: string): Promise<SaldoActivo> {
-    const useTestnet = await this.resolveUseTestnet(botId);
-    const exchange = this.getExchange(useTestnet);
-    const balance = await this.getCachedBalance(exchange, useTestnet);
+    const exchange = this.getExchange();
+    const balance = await this.getCachedBalance(exchange);
     const sym = activo.toUpperCase();
     const entry = balance[sym] as BalanceEntry | undefined;
     const disponible = Number(entry?.free ?? 0);
 
     const reg = await prisma.botPortafolioVirtual.findUnique({
-      where: { bot_id_activo: { bot_id: botId, activo: sym } },
+      where: {
+        bot_id_activo_entorno: {
+          bot_id: botId,
+          activo: sym,
+          entorno: this.entornoMainnet,
+        },
+      },
     });
 
     return {
       activo: sym,
-      disponible,
+      disponible: Number.isFinite(disponible) ? disponible : 0,
       costoPromedioEntrada: Number(reg?.costo_promedio_entrada ?? 0),
       maxPrecioAlcanzado: Number(reg?.max_precio_alcanzado ?? 0),
     };
   }
 
   async obtenerTodosLosSaldos(botId: string): Promise<SaldoActivo[]> {
-    const useTestnet = await this.resolveUseTestnet(botId);
-    const exchange = this.getExchange(useTestnet);
-    const balance = await this.getCachedBalance(exchange, useTestnet);
+    const exchange = this.getExchange();
+    const balance = await this.getCachedBalance(exchange);
+
     const activosLocales = await prisma.botPortafolioVirtual.findMany({
-      where: { bot_id: botId },
+      where: { bot_id: botId, entorno: this.entornoMainnet },
     });
-    const mapaLocal = new Map(activosLocales.map((a) => [a.activo, a]));
 
     const resultado: SaldoActivo[] = [];
-    for (const [activo, info] of Object.entries(balance)) {
-      if (
-        typeof info === 'object' &&
-        info !== null &&
-        'free' in info &&
-        Number((info as BalanceEntry).free) > 0
-      ) {
-        const local = mapaLocal.get(activo);
-        resultado.push({
-          activo,
-          disponible: Number((info as BalanceEntry).free),
-          costoPromedioEntrada: Number(local?.costo_promedio_entrada ?? 0),
-          maxPrecioAlcanzado: Number(local?.max_precio_alcanzado ?? 0),
-        });
-      }
+
+    const usdtEntry = balance['USDT'] as BalanceEntry | undefined;
+    const usdtFree = Number(usdtEntry?.free ?? 0);
+    if (Number.isFinite(usdtFree) && usdtFree > 0) {
+      resultado.push({
+        activo: 'USDT',
+        disponible: usdtFree,
+        costoPromedioEntrada: 0,
+        maxPrecioAlcanzado: 0,
+      });
+    }
+
+    for (const local of activosLocales) {
+      const sym = local.activo.toUpperCase();
+      if (sym === 'USDT') continue;
+
+      const saldoLocal = Number(local.saldo_disponible ?? 0);
+      if (saldoLocal <= 0) continue;
+
+      const info = balance[sym] as BalanceEntry | undefined;
+      const freeExchange = Number(info?.free ?? 0);
+      if (!Number.isFinite(freeExchange) || freeExchange <= 0) continue;
+
+      const disponibleEfectivo = Math.min(freeExchange, saldoLocal);
+      if (disponibleEfectivo <= 0) continue;
+
+      resultado.push({
+        activo: sym,
+        disponible: disponibleEfectivo,
+        costoPromedioEntrada: Number(local.costo_promedio_entrada ?? 0),
+        maxPrecioAlcanzado: Number(local.max_precio_alcanzado ?? 0),
+      });
     }
 
     return resultado;
@@ -175,16 +154,11 @@ export class LiveAdapter implements TradingAdapter {
     clientOrderId: string,
     simbolo: string
   ): Promise<OrdenResult | null> {
-    const ordenLocal = await prisma.botOrden.findUnique({
-      where: { client_order_id: clientOrderId },
-      select: { bot_id: true },
-    });
-    const useTestnet = await this.resolveUseTestnet(ordenLocal?.bot_id);
-    const exchange = this.getExchange(useTestnet);
+    const exchange = this.getExchange();
     const ccxtSymbol = this.toCcxtSymbol(simbolo);
 
     try {
-      await this.ensureMarketsLoaded(exchange, useTestnet);
+      await this.ensureMarketsLoaded(exchange);
       const orden = await exchange.fetchOrder(undefined as unknown as string, ccxtSymbol, {
         origClientOrderId: clientOrderId,
       });
@@ -214,8 +188,7 @@ export class LiveAdapter implements TradingAdapter {
   }
 
   async ejecutarOrden(req: OrdenRequest): Promise<OrdenResult> {
-    const useTestnet = await this.resolveUseTestnet(req.botId);
-    const { apiKey, secret } = this.getCredentials(useTestnet);
+    const { apiKey, secret } = this.getCredentials();
 
     if (!apiKey || !secret) {
       return {
@@ -225,21 +198,17 @@ export class LiveAdapter implements TradingAdapter {
         cantidad: 0,
         totalUsdt: 0,
         comisionUsdt: 0,
-        error: useTestnet
-          ? 'Faltan BINANCE_API_KEY_TESTNET / BINANCE_API_SECRET_TESTNET en el archivo .env'
-          : 'Faltan BINANCE_API_KEY / BINANCE_API_SECRET en el archivo .env',
+        error: 'Faltan BINANCE_API_KEY / BINANCE_API_SECRET en el archivo .env',
       };
     }
 
-    // 1. Verificar si ya existe para evitar duplicados (Crash Recovery)
     const existente = await this.verificarOrdenPorClientId(req.clientOrderId, req.simbolo);
     if (existente && existente.estado !== 'ERROR') return existente;
 
-    const exchange = this.getExchange(useTestnet);
+    const exchange = this.getExchange();
     const ccxtSymbol = this.toCcxtSymbol(req.simbolo);
     const baseAsset = req.simbolo.replace(/USDT$/, '').toUpperCase();
 
-    // 2. Registrar intención en BD en estado ENVIANDO antes de llamar a Binance
     const registroBD = await prisma.botOrden.upsert({
       where: { client_order_id: req.clientOrderId },
       update: {},
@@ -259,28 +228,54 @@ export class LiveAdapter implements TradingAdapter {
     });
 
     try {
-      await this.ensureMarketsLoaded(exchange, useTestnet);
+      await this.ensureMarketsLoaded(exchange);
       const market = exchange.market(ccxtSymbol);
 
       const precioRef = new Decimal(req.precioReferencia);
-      // Margen de 0.15% aplicado como colchón de precio/slippage para cálculo de tamaño de orden
+      if (!precioRef.isFinite() || precioRef.lte(0)) {
+        throw new Error(`Precio de referencia inválido para ${market.symbol}`);
+      }
+
       const factorMargen =
         req.lado === 'BUY'
           ? new Decimal(1).plus(this.margenEjecucionPct)
           : new Decimal(1).minus(this.margenEjecucionPct);
-      const precioConMargen = precioRef.mul(factorMargen).toNumber();
+      const precioConMargen = precioRef.mul(factorMargen);
 
-      const cantidadRaw =
-        req.lado === 'BUY'
-          ? new Decimal(req.montoUsdt ?? 0).div(precioConMargen).toNumber()
-          : Number(req.cantidad ?? 0);
-      const cantidadAjustada = Number(exchange.amountToPrecision(ccxtSymbol, cantidadRaw));
+      let cantidadBaseParaAjustar = Number(req.cantidad ?? 0);
+      if (req.lado === 'BUY') {
+        cantidadBaseParaAjustar = new Decimal(req.montoUsdt ?? 0).div(precioConMargen).toNumber();
+      } else {
+        const balance = await this.getCachedBalance(exchange);
+        const freeActual = Number((balance[baseAsset] as BalanceEntry | undefined)?.free ?? 0);
+        if (Number.isFinite(freeActual) && freeActual > 0) {
+          cantidadBaseParaAjustar = Math.min(cantidadBaseParaAjustar, freeActual);
+        }
+      }
 
-      if (cantidadAjustada <= 0) {
+      const cantidadAjustada = Number(
+        exchange.amountToPrecision(ccxtSymbol, cantidadBaseParaAjustar)
+      );
+
+      if (!Number.isFinite(cantidadAjustada) || cantidadAjustada <= 0) {
         throw new Error(`Cantidad inválida para ${market.symbol}`);
       }
 
-      // Ejecución MARKET para evitar órdenes limit colgadas si el precio se mueve rápido
+      const minAmount = Number(market.limits?.amount?.min ?? 0);
+      if (minAmount > 0 && cantidadAjustada < minAmount) {
+        throw new Error(
+          `Cantidad ${cantidadAjustada} menor al mínimo permitido (${minAmount}) en ${market.symbol}`
+        );
+      }
+
+      const minCost = Number(market.limits?.cost?.min ?? 0);
+      const nocionalEstimado = new Decimal(cantidadAjustada).mul(precioRef).toNumber();
+      if (minCost > 0 && nocionalEstimado < minCost) {
+        throw new Error(
+          `Monto estimado $${nocionalEstimado.toFixed(2)} menor al mínimo nocional ($${minCost}) en ${market.symbol}`
+        );
+      }
+
       const order = await exchange.createOrder(
         ccxtSymbol,
         'market',
@@ -290,43 +285,90 @@ export class LiveAdapter implements TradingAdapter {
         { newClientOrderId: req.clientOrderId }
       );
 
-      this.invalidarCacheBalance(useTestnet);
+      this.invalidarCacheBalance();
 
-      const precioExec = Number(order.average ?? order.price ?? precioConMargen);
+      const precioExec = Number(order.average ?? order.price ?? precioConMargen.toNumber());
       const cantExec = Number(order.filled ?? cantidadAjustada);
       const totalUsdt = Number(order.cost ?? precioExec * cantExec);
       const comision = Number(order.fee?.cost ?? totalUsdt * 0.001);
 
       let pnlRealizado: number | undefined;
       if (req.lado === 'BUY') {
+        const prev = await prisma.botPortafolioVirtual.findUnique({
+          where: {
+            bot_id_activo_entorno: {
+              bot_id: req.botId,
+              activo: baseAsset,
+              entorno: this.entornoMainnet,
+            },
+          },
+        });
+
+        const saldoPrevio = new Decimal(prev?.saldo_disponible ?? 0);
+        const costoPrevio = new Decimal(prev?.costo_promedio_entrada ?? 0);
+        const maxPrevio = new Decimal(prev?.max_precio_alcanzado ?? 0);
+        const cantNueva = new Decimal(cantExec);
+        const precioNuevo = new Decimal(precioExec);
+
+        const nuevoSaldoTotal = saldoPrevio.plus(cantNueva);
+        const nuevoCostoPromedio =
+          nuevoSaldoTotal.gt(0) && saldoPrevio.gt(0)
+            ? saldoPrevio
+                .mul(costoPrevio)
+                .plus(cantNueva.mul(precioNuevo))
+                .div(nuevoSaldoTotal)
+                .toNumber()
+            : precioExec;
+        const nuevoMaxPrecio = Decimal.max(maxPrevio, precioNuevo).toNumber();
+
         await prisma.botPortafolioVirtual.upsert({
-          where: { bot_id_activo: { bot_id: req.botId, activo: baseAsset } },
+          where: {
+            bot_id_activo_entorno: {
+              bot_id: req.botId,
+              activo: baseAsset,
+              entorno: this.entornoMainnet,
+            },
+          },
           create: {
             bot_id: req.botId,
             activo: baseAsset,
+            entorno: this.entornoMainnet,
             saldo_disponible: cantExec,
             costo_promedio_entrada: precioExec,
             max_precio_alcanzado: precioExec,
           },
           update: {
-            saldo_disponible: cantExec,
-            costo_promedio_entrada: precioExec,
-            max_precio_alcanzado: precioExec,
+            saldo_disponible: nuevoSaldoTotal.toNumber(),
+            costo_promedio_entrada: nuevoCostoPromedio,
+            max_precio_alcanzado: nuevoMaxPrecio,
           },
         });
       } else {
         const prev = await prisma.botPortafolioVirtual.findUnique({
-          where: { bot_id_activo: { bot_id: req.botId, activo: baseAsset } },
+          where: {
+            bot_id_activo_entorno: {
+              bot_id: req.botId,
+              activo: baseAsset,
+              entorno: this.entornoMainnet,
+            },
+          },
         });
         const costoBase = Number(prev?.costo_promedio_entrada ?? 0) * cantExec;
         pnlRealizado = Number((totalUsdt - comision - costoBase).toFixed(2));
 
         const saldoPrevio = new Decimal(prev?.saldo_disponible ?? cantExec);
-        const restante = Decimal.max(0, saldoPrevio.minus(cantExec)).toNumber();
+        const rawRestante = Decimal.max(0, saldoPrevio.minus(cantExec));
+        const restante = rawRestante.lte(POLVO_MINIMO_ACTIVO) ? 0 : rawRestante.toNumber();
 
         if (prev) {
           await prisma.botPortafolioVirtual.update({
-            where: { bot_id_activo: { bot_id: req.botId, activo: baseAsset } },
+            where: {
+              bot_id_activo_entorno: {
+                bot_id: req.botId,
+                activo: baseAsset,
+                entorno: this.entornoMainnet,
+              },
+            },
             data: {
               saldo_disponible: restante,
               ...(restante <= 0

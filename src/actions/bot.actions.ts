@@ -1,9 +1,16 @@
 'use server';
 
-import { PrismaClient, EstadoBot, ModoTrading } from '@prisma/client';
+import {
+  PrismaClient,
+  EstadoBot,
+  ModoTrading,
+  EntornoPortafolio,
+  EstrategiaBot,
+} from '@prisma/client';
 import { revalidatePath, unstable_noStore as noStore } from 'next/cache';
 import { ENV } from '@/core/config/env';
 import { scannerService } from '@/core/scanner/ScannerService';
+import { marketData } from '@/core/market/MarketData';
 import {
   binanceOrderClient,
   type BinanceBalanceItem,
@@ -21,18 +28,18 @@ if (process.env.NODE_ENV !== 'production') {
 }
 
 const cachePreciosDashboard = new Map<string, { precio: number; actualizadoEn: number }>();
-const TTL_CACHE_PRECIOS_MS = 15_000;
 
 let cacheDashboardData: { data: DashboardData; actualizadoEn: number } | null = null;
 let promesaDashboardEnCurso: Promise<DashboardData> | null = null;
-const TTL_CACHE_DASHBOARD_MS = 10_000;
 
 export interface DashboardData {
   bot: {
     id: string;
     nombre: string;
     modo: ModoTrading;
+    entorno: EntornoPortafolio;
     estado: EstadoBot;
+    estrategia: EstrategiaBot;
     capitalAsignado: number;
     maxPosiciones: number;
     scoreMinimo: number;
@@ -51,6 +58,10 @@ export interface DashboardData {
     workerHeartbeatMs: number;
     binanceTestnet: boolean;
     pisoVentaPct: number;
+    gridNiveles: number;
+    gridRangoPct: number;
+    dcaCaidaPct: number;
+    dcaMaxOrdenes: number;
     ultimoHeartbeat: string | null;
   } | null;
   portafolio: {
@@ -100,9 +111,20 @@ export interface DashboardData {
   }[];
 }
 
+function resolverEntornoPorModo(modo: ModoTrading): EntornoPortafolio {
+  return modo === 'LIVE' ? 'MAINNET' : 'PAPER';
+}
+
+function resolverUsarTestnetPorModo(modo: ModoTrading): boolean {
+  // PAPER usa Testnet; LIVE usa Mainnet (false)
+  return modo === 'PAPER';
+}
+
 function invalidarCachesDashboard(): void {
   cacheDashboardData = null;
   promesaDashboardEnCurso = null;
+  cachePreciosDashboard.clear();
+  marketData.limpiarCaches();
 }
 
 function resolverBaseUrlPrecio(usarTestnet: boolean): string {
@@ -114,7 +136,8 @@ function resolverBaseUrlPrecio(usarTestnet: boolean): string {
 
 async function obtenerPreciosVivosBinance(
   activos: string[],
-  usarTestnet: boolean
+  usarTestnet: boolean,
+  ttlMs: number
 ): Promise<Map<string, number>> {
   const mapa = new Map<string, number>();
   if (activos.length === 0) return mapa;
@@ -125,19 +148,18 @@ async function obtenerPreciosVivosBinance(
   await Promise.all(
     activos.map(async (activo) => {
       const symBase = activo.toUpperCase();
-      const cacheKey = `${usarTestnet ? 'TESTNET' : 'LIVE'}:${symBase}`;
+      const cacheKey = `${usarTestnet ? 'TESTNET' : 'MAINNET'}:${symBase}`;
       const cached = cachePreciosDashboard.get(cacheKey);
 
-      if (cached && ahora - cached.actualizadoEn <= TTL_CACHE_PRECIOS_MS) {
+      if (cached && ahora - cached.actualizadoEn <= ttlMs) {
         mapa.set(symBase, cached.precio);
         return;
       }
 
       try {
-        const res = await fetch(
-          `${baseUrl}/api/v3/ticker/price?symbol=${symBase}USDT`,
-          { cache: 'no-store' }
-        );
+        const res = await fetch(`${baseUrl}/api/v3/ticker/price?symbol=${symBase}USDT`, {
+          cache: 'no-store',
+        });
         if (res.ok) {
           const data: { price?: string } = await res.json();
           if (data.price) {
@@ -178,9 +200,14 @@ async function construirEstadoDashboard(): Promise<DashboardData> {
     };
   }
 
+  const entorno = resolverEntornoPorModo(bot.modo);
+  const esLive = bot.modo === 'LIVE';
+  const usarTestnet = resolverUsarTestnetPorModo(bot.modo);
+  const ttlVelocidadMs = Math.max(5000, Number(bot.worker_heartbeat_ms));
+
   const [portafolio, watchlist, ordenes, logs] = await Promise.all([
     prisma.botPortafolioVirtual.findMany({
-      where: { bot_id: bot.id },
+      where: { bot_id: bot.id, entorno },
       orderBy: { activo: 'asc' },
     }),
     prisma.botWatchlist.findMany({
@@ -188,7 +215,7 @@ async function construirEstadoDashboard(): Promise<DashboardData> {
       take: 25,
     }),
     prisma.botOrden.findMany({
-      where: { bot_id: bot.id },
+      where: { bot_id: bot.id, modo: bot.modo },
       orderBy: { creado_en: 'desc' },
       take: 20,
     }),
@@ -202,11 +229,8 @@ async function construirEstadoDashboard(): Promise<DashboardData> {
   let saldosBinance: BinanceBalanceItem[] = [];
   let ordenesAbiertasBinance: BinanceOrderResponse[] = [];
   let historialOrdenesBinance: BinanceOrderResponse[] = [];
-  const esLive = bot.modo === 'LIVE';
-  const usarTestnet = Boolean(bot.binance_testnet);
 
   if (esLive) {
-    // Símbolos únicos de tus órdenes locales + monedas con saldo en portafolio
     const simbolosSet = new Set<string>([
       ...ordenes.map((o) => o.simbolo.toUpperCase()),
       ...portafolio
@@ -216,11 +240,11 @@ async function construirEstadoDashboard(): Promise<DashboardData> {
 
     try {
       const [saldos, abiertas, historiales] = await Promise.all([
-        binanceOrderClient.obtenerCuentaBinance(usarTestnet),
-        binanceOrderClient.obtenerOrdenesAbiertas(usarTestnet),
+        binanceOrderClient.obtenerCuentaBinance(false),
+        binanceOrderClient.obtenerOrdenesAbiertas(false),
         Promise.all(
           Array.from(simbolosSet).map((sym) =>
-            binanceOrderClient.obtenerHistorialOrdenes(usarTestnet, sym).catch(() => [])
+            binanceOrderClient.obtenerHistorialOrdenes(false, sym).catch(() => [])
           )
         ),
       ]);
@@ -231,14 +255,13 @@ async function construirEstadoDashboard(): Promise<DashboardData> {
         .flat()
         .sort((a, b) => Number(b.orderId) - Number(a.orderId));
     } catch (err) {
-      console.error('Error consultando Binance en Dashboard:', err);
+      console.error('Error consultando Binance Mainnet en Dashboard:', err);
       saldosBinance = [];
       ordenesAbiertasBinance = [];
       historialOrdenesBinance = [];
     }
   }
 
-  // Incluir monedas de la BD y monedas con saldo real en Binance Spot
   const monedasConSaldoSet = new Set<string>([
     ...portafolio
       .filter((p) => p.activo !== 'USDT' && Number(p.saldo_disponible) > 0)
@@ -250,10 +273,10 @@ async function construirEstadoDashboard(): Promise<DashboardData> {
 
   const preciosVivos = await obtenerPreciosVivosBinance(
     Array.from(monedasConSaldoSet),
-    usarTestnet
+    usarTestnet,
+    ttlVelocidadMs
   );
 
-  // Calcular Total real en Spot (USDT + valor en USD de cada cripto en Binance)
   const totalSpotUsd = Number(
     saldosBinance
       .reduce((acc, b) => {
@@ -270,7 +293,9 @@ async function construirEstadoDashboard(): Promise<DashboardData> {
       id: bot.id,
       nombre: bot.nombre,
       modo: bot.modo,
+      entorno,
       estado: bot.estado,
+      estrategia: bot.estrategia,
       capitalAsignado: Number(bot.capital_asignado),
       maxPosiciones: bot.max_posiciones,
       scoreMinimo: bot.score_minimo,
@@ -287,8 +312,12 @@ async function construirEstadoDashboard(): Promise<DashboardData> {
       maxSpreadPct: Number(bot.max_spread_pct),
       maxCaida24hPct: Number(bot.max_caida_24h_pct),
       workerHeartbeatMs: bot.worker_heartbeat_ms,
-      binanceTestnet: bot.binance_testnet,
+      binanceTestnet: usarTestnet,
       pisoVentaPct: Number(bot.piso_venta_pct ?? -15),
+      gridNiveles: Number(bot.grid_niveles ?? 3),
+      gridRangoPct: Number(bot.grid_rango_pct ?? 6),
+      dcaCaidaPct: Number(bot.dca_caida_pct ?? -3),
+      dcaMaxOrdenes: Number(bot.dca_max_ordenes ?? 2),
       ultimoHeartbeat: bot.ultimo_heartbeat ? bot.ultimo_heartbeat.toISOString() : null,
     },
     portafolio: portafolio.map((p) => {
@@ -355,8 +384,14 @@ async function construirEstadoDashboard(): Promise<DashboardData> {
 export async function obtenerEstadoDashboard(forzarFrescura = false): Promise<DashboardData> {
   noStore();
 
+  const botCfg = await prisma.botConfig.findFirst({
+    orderBy: { creado_en: 'asc' },
+    select: { worker_heartbeat_ms: true },
+  });
+  const ttlDashboardMs = Math.max(5000, Number(botCfg?.worker_heartbeat_ms ?? 10_000));
+
   const ahora = Date.now();
-  if (!forzarFrescura && cacheDashboardData && ahora - cacheDashboardData.actualizadoEn <= TTL_CACHE_DASHBOARD_MS) {
+  if (!forzarFrescura && cacheDashboardData && ahora - cacheDashboardData.actualizadoEn <= ttlDashboardMs) {
     return cacheDashboardData.data;
   }
 
@@ -388,18 +423,6 @@ export async function cambiarEstadoBot(botId: string, nuevoEstado: EstadoBot) {
   revalidatePath('/');
 }
 
-export async function cambiarModoBot(botId: string, nuevoModo: ModoTrading) {
-  await prisma.botConfig.update({
-    where: { id: botId },
-    data: {
-      modo: nuevoModo,
-      estado: 'PAUSADO',
-    },
-  });
-  invalidarCachesDashboard();
-  revalidatePath('/');
-}
-
 export async function configurarCapitalSimulado(
   botId: string,
   nuevoCapitalUsdt: number,
@@ -408,6 +431,8 @@ export async function configurarCapitalSimulado(
   if (!Number.isFinite(nuevoCapitalUsdt) || nuevoCapitalUsdt <= 0) {
     throw new Error('El monto simulado debe ser mayor a 0.');
   }
+
+  const entornoPaper = resolverEntornoPorModo('PAPER');
 
   await prisma.$transaction(async (tx) => {
     await tx.botConfig.update({
@@ -423,15 +448,19 @@ export async function configurarCapitalSimulado(
         where: { bot_id: botId, modo: 'PAPER' },
       });
       await tx.botPortafolioVirtual.deleteMany({
-        where: { bot_id: botId, activo: { not: 'USDT' } },
+        where: { bot_id: botId, entorno: entornoPaper, activo: { not: 'USDT' } },
+      });
+      await tx.botGridNivel.deleteMany({
+        where: { bot_id: botId, entorno: entornoPaper },
       });
     }
 
     await tx.botPortafolioVirtual.upsert({
-      where: { bot_id_activo: { bot_id: botId, activo: 'USDT' } },
+      where: { bot_id_activo_entorno: { bot_id: botId, activo: 'USDT', entorno: entornoPaper } },
       create: {
         bot_id: botId,
         activo: 'USDT',
+        entorno: entornoPaper,
         saldo_disponible: nuevoCapitalUsdt,
       },
       update: {
@@ -464,6 +493,11 @@ export async function actualizarConfigBot(
     workerHeartbeatMs: number;
     binanceTestnet: boolean;
     pisoVentaPct: number;
+    estrategia: EstrategiaBot;
+    gridNiveles: number;
+    gridRangoPct: number;
+    dcaCaidaPct: number;
+    dcaMaxOrdenes: number;
   }
 ) {
   if (!Number.isFinite(datos.scoreMinimo) || datos.scoreMinimo < 1 || datos.scoreMinimo > 100) {
@@ -481,6 +515,25 @@ export async function actualizarConfigBot(
   if (datos.scannerIntervalMs < 5000 || datos.workerHeartbeatMs < 5000) {
     throw new Error('Por seguridad (rate limit de Binance), los intervalos deben ser >= 5000 ms.');
   }
+  if (!Number.isFinite(datos.gridNiveles) || datos.gridNiveles < 2 || datos.gridNiveles > 10) {
+    throw new Error('Los niveles de Grid deben estar entre 2 y 10.');
+  }
+  if (!Number.isFinite(datos.gridRangoPct) || datos.gridRangoPct <= 0) {
+    throw new Error('El rango de Grid (%) debe ser mayor a 0.');
+  }
+  if (!Number.isFinite(datos.dcaCaidaPct) || datos.dcaCaidaPct >= 0) {
+    throw new Error('La caída para DCA (%) debe ser un valor negativo (ej. -3).');
+  }
+  if (!Number.isFinite(datos.dcaMaxOrdenes) || datos.dcaMaxOrdenes < 1 || datos.dcaMaxOrdenes > 5) {
+    throw new Error('El máximo de recompras DCA debe estar entre 1 y 5.');
+  }
+
+  const actual = await prisma.botConfig.findUnique({
+    where: { id: botId },
+    select: { modo: true },
+  });
+  const modoActual = actual?.modo ?? 'PAPER';
+  const testnetEfectivo = resolverUsarTestnetPorModo(modoActual);
 
   await prisma.botConfig.update({
     where: { id: botId },
@@ -500,9 +553,19 @@ export async function actualizarConfigBot(
       max_perdida_diaria_p: datos.maxPerdidaDiariaPct,
       circuit_breaker_pct: datos.circuitBreakerPct,
       worker_heartbeat_ms: datos.workerHeartbeatMs,
-      binance_testnet: datos.binanceTestnet,
+      binance_testnet: testnetEfectivo,
       piso_venta_pct: datos.pisoVentaPct,
+      estrategia: datos.estrategia,
+      grid_niveles: datos.gridNiveles,
+      grid_rango_pct: datos.gridRangoPct,
+      dca_caida_pct: datos.dcaCaidaPct,
+      dca_max_ordenes: datos.dcaMaxOrdenes,
     },
+  });
+
+  marketData.configurarVelocidadActualizacion({
+    frescuraStreamMs: datos.workerHeartbeatMs,
+    ttlCacheMs: datos.workerHeartbeatMs,
   });
 
   invalidarCachesDashboard();
@@ -511,6 +574,48 @@ export async function actualizarConfigBot(
 
 export async function forzarEscaneoManual() {
   await scannerService.ejecutarEscaneo();
+  invalidarCachesDashboard();
+  revalidatePath('/');
+}
+
+export async function reiniciarWorkerConNuevoModo(
+  botId: string,
+  nuevoModo: 'PAPER' | 'TESTNET' | 'LIVE'
+) {
+  const modoPrisma: ModoTrading = nuevoModo === 'LIVE' ? 'LIVE' : 'PAPER';
+
+  await prisma.botConfig.update({
+    where: { id: botId },
+    data: {
+      modo: modoPrisma,
+      binance_testnet: modoPrisma === 'PAPER',
+      reinicio_solicitado_en: new Date(),
+    },
+  });
+
+  revalidatePath('/');
+}
+
+export async function solicitarReinicioWorker(botId: string) {
+  await prisma.botConfig.update({
+    where: { id: botId },
+    data: {
+      reinicio_solicitado_en: new Date(),
+    },
+  });
+
+  revalidatePath('/');
+}
+
+export async function cambiarModoBot(botId: string, nuevoModo: ModoTrading) {
+  await prisma.botConfig.update({
+    where: { id: botId },
+    data: {
+      modo: nuevoModo,
+      estado: 'PAUSADO',
+    },
+  });
+
   invalidarCachesDashboard();
   revalidatePath('/');
 }

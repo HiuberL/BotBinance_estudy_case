@@ -1,22 +1,32 @@
-import { PrismaClient, ModoTrading } from '@prisma/client';
+import { PrismaClient, ModoTrading, EntornoPortafolio } from '@prisma/client';
 import Decimal from 'decimal.js';
 import { ENV } from '../config/env';
 import { OrdenRequest, OrdenResult, SaldoActivo, TradingAdapter } from '../types';
 import { binanceOrderClient } from './BinanceOrderClient';
 
 const prisma = new PrismaClient();
+const POLVO_MINIMO_ACTIVO = new Decimal('1e-8');
 
 export class PaperAdapter implements TradingAdapter {
   readonly modo: ModoTrading = 'PAPER';
+  private readonly entornoPaper: EntornoPortafolio = 'PAPER';
+  private readonly useTestnet = true;
 
   async obtenerSaldo(botId: string, activo: string): Promise<SaldoActivo> {
+    const sym = activo.toUpperCase();
     const reg = await prisma.botPortafolioVirtual.findUnique({
-      where: { bot_id_activo: { bot_id: botId, activo: activo.toUpperCase() } },
+      where: {
+        bot_id_activo_entorno: {
+          bot_id: botId,
+          activo: sym,
+          entorno: this.entornoPaper,
+        },
+      },
     });
 
     if (!reg) {
       return {
-        activo: activo.toUpperCase(),
+        activo: sym,
         disponible: 0,
         costoPromedioEntrada: 0,
         maxPrecioAlcanzado: 0,
@@ -32,7 +42,9 @@ export class PaperAdapter implements TradingAdapter {
   }
 
   async obtenerTodosLosSaldos(botId: string): Promise<SaldoActivo[]> {
-    const regs = await prisma.botPortafolioVirtual.findMany({ where: { bot_id: botId } });
+    const regs = await prisma.botPortafolioVirtual.findMany({
+      where: { bot_id: botId, entorno: this.entornoPaper },
+    });
     return regs.map((r) => ({
       activo: r.activo,
       disponible: Number(r.saldo_disponible),
@@ -59,42 +71,34 @@ export class PaperAdapter implements TradingAdapter {
     }
 
     if (simbolo) {
-      const bot = await prisma.botConfig.findFirst({ orderBy: { creado_en: 'asc' } });
-      if (bot?.binance_testnet) {
-        const remote = await binanceOrderClient.consultarOrdenPorClientId({
-          useTestnet: true,
-          symbol: simbolo,
-          origClientOrderId: clientOrderId,
-        });
-        if (remote) {
-          const cant = new Decimal(remote.executedQty || '0');
-          const total = new Decimal(remote.cummulativeQuoteQty || '0');
-          const precioExec = cant.gt(0) ? total.div(cant) : new Decimal(0);
-          const estadoMapeado = mapearEstadoBinance(remote.status);
-          return {
-            ok: remote.status === 'FILLED',
-            estado: estadoMapeado,
-            precioEjecucion: precioExec.toNumber(),
-            cantidad: cant.toNumber(),
-            totalUsdt: total.toNumber(),
-            comisionUsdt: 0,
-          };
-        }
+      const remote = await binanceOrderClient.consultarOrdenPorClientId({
+        useTestnet: this.useTestnet,
+        symbol: simbolo,
+        origClientOrderId: clientOrderId,
+      });
+      if (remote) {
+        const cant = new Decimal(remote.executedQty || '0');
+        const total = new Decimal(remote.cummulativeQuoteQty || '0');
+        const precioExec = cant.gt(0) ? total.div(cant) : new Decimal(0);
+        return {
+          ok: remote.status === 'FILLED',
+          estado: mapearEstadoBinance(remote.status),
+          precioEjecucion: precioExec.toNumber(),
+          cantidad: cant.toNumber(),
+          totalUsdt: total.toNumber(),
+          comisionUsdt: 0,
+        };
       }
     }
 
     return null;
   }
 
-
-
   async ejecutarOrden(req: OrdenRequest): Promise<OrdenResult> {
-    // Evitar duplicados si la orden ya existe por client_order_id (Crash Recovery)
     const existente = await this.verificarOrdenPorClientId(req.clientOrderId, req.simbolo);
     if (existente) return existente;
 
     const bot = await prisma.botConfig.findUnique({ where: { id: req.botId } });
-    const useTestnet = Boolean(bot?.binance_testnet);
     const comisionPct = new Decimal(
       bot?.comision_simulada_p?.toString() ?? ENV.PAPER_COMISION_PCT ?? '0.1'
     ).div(100);
@@ -102,7 +106,7 @@ export class PaperAdapter implements TradingAdapter {
     const baseAsset = req.simbolo.replace(/USDT$/, '').toUpperCase();
     let precio = new Decimal(req.precioReferencia);
 
-    if (precio.lte(0) && !useTestnet) {
+    if (!precio.isFinite() || precio.lte(0)) {
       return {
         ok: false,
         estado: 'ERROR',
@@ -110,7 +114,7 @@ export class PaperAdapter implements TradingAdapter {
         cantidad: 0,
         totalUsdt: 0,
         comisionUsdt: 0,
-        error: 'Precio de referencia inválido',
+        error: 'Precio de referencia inválido para ejecución pre-productiva',
       };
     }
 
@@ -119,22 +123,28 @@ export class PaperAdapter implements TradingAdapter {
       let montoOperacionUsdt: Decimal;
       let comisionUsdt: Decimal;
 
-      if (useTestnet) {
-        const saldoAssetRow = await prisma.botPortafolioVirtual.findUnique({
-          where: { bot_id_activo: { bot_id: req.botId, activo: baseAsset } },
-        });
-        const cantDisponibleBd = new Decimal(saldoAssetRow?.saldo_disponible.toString() ?? '0');
-        const cantSolicitadaVenta = req.cantidad
-          ? Decimal.min(new Decimal(req.cantidad), cantDisponibleBd)
-          : cantDisponibleBd;
+      const saldoAssetRow = await prisma.botPortafolioVirtual.findUnique({
+        where: {
+          bot_id_activo_entorno: {
+            bot_id: req.botId,
+            activo: baseAsset,
+            entorno: this.entornoPaper,
+          },
+        },
+      });
+
+      if (req.lado === 'BUY') {
+        const montoSolicitado = new Decimal(req.montoUsdt ?? 0);
+        if (!montoSolicitado.isFinite() || montoSolicitado.lte(0)) {
+          throw new Error('Monto USDT inválido para compra en PAPER');
+        }
 
         const orderRes = await binanceOrderClient.enviarOrdenMarket({
-          useTestnet: true,
+          useTestnet: this.useTestnet,
           symbol: req.simbolo,
-          side: req.lado,
+          side: 'BUY',
           clientOrderId: req.clientOrderId,
-          quantity: req.lado === 'SELL' ? cantSolicitadaVenta.toNumber() : undefined,
-          quoteOrderQty: req.lado === 'BUY' ? req.montoUsdt : undefined,
+          quoteOrderQty: montoSolicitado.toNumber(),
         });
 
         cantidadEjecutada = new Decimal(orderRes.executedQty || '0');
@@ -142,6 +152,9 @@ export class PaperAdapter implements TradingAdapter {
 
         if (cantidadEjecutada.gt(0) && montoOperacionUsdt.gt(0)) {
           precio = montoOperacionUsdt.div(cantidadEjecutada);
+        } else {
+          montoOperacionUsdt = montoSolicitado;
+          cantidadEjecutada = montoOperacionUsdt.div(precio);
         }
 
         const comisionFillsUsdt =
@@ -154,79 +167,132 @@ export class PaperAdapter implements TradingAdapter {
           ? comisionFillsUsdt
           : montoOperacionUsdt.mul(comisionPct);
       } else {
-        if (req.lado === 'BUY') {
-          montoOperacionUsdt = new Decimal(req.montoUsdt ?? 0);
-          comisionUsdt = montoOperacionUsdt.mul(comisionPct);
-          const montoNeto = montoOperacionUsdt.minus(comisionUsdt);
-          cantidadEjecutada = montoNeto.div(precio);
-        } else {
-          const saldoAssetRow = await prisma.botPortafolioVirtual.findUnique({
-            where: { bot_id_activo: { bot_id: req.botId, activo: baseAsset } },
-          });
-          const cantDisponible = new Decimal(saldoAssetRow?.saldo_disponible.toString() ?? '0');
-          cantidadEjecutada = req.cantidad
-            ? Decimal.min(new Decimal(req.cantidad), cantDisponible)
-            : cantDisponible;
+        const cantDisponibleBd = new Decimal(saldoAssetRow?.saldo_disponible.toString() ?? '0');
+        const cantSolicitadaVenta = req.cantidad
+          ? Decimal.min(new Decimal(req.cantidad), cantDisponibleBd)
+          : cantDisponibleBd;
 
-          const bruto = cantidadEjecutada.mul(precio);
-          comisionUsdt = bruto.mul(comisionPct);
-          montoOperacionUsdt = bruto.minus(comisionUsdt);
+        if (!cantSolicitadaVenta.isFinite() || cantSolicitadaVenta.lte(0)) {
+          throw new Error(`No hay saldo disponible de ${baseAsset} para vender`);
         }
+
+        const orderRes = await binanceOrderClient.enviarOrdenMarket({
+          useTestnet: this.useTestnet,
+          symbol: req.simbolo,
+          side: 'SELL',
+          clientOrderId: req.clientOrderId,
+          quantity: cantSolicitadaVenta.toNumber(),
+        });
+
+        const ejecutadaTestnet = new Decimal(orderRes.executedQty || '0');
+        const quoteTestnet = new Decimal(orderRes.cummulativeQuoteQty || '0');
+
+        cantidadEjecutada = ejecutadaTestnet.gt(0)
+          ? Decimal.min(ejecutadaTestnet, cantSolicitadaVenta)
+          : cantSolicitadaVenta;
+
+        if (ejecutadaTestnet.gt(0) && quoteTestnet.gt(0)) {
+          precio = quoteTestnet.div(ejecutadaTestnet);
+        }
+
+        const bruto = cantidadEjecutada.mul(precio);
+        comisionUsdt = quoteTestnet.gt(0)
+          ? (
+              orderRes.fills?.reduce((acc, f) => {
+                if (f.commissionAsset === 'USDT') return acc.plus(f.commission || '0');
+                return acc;
+              }, new Decimal(0)) ?? bruto.mul(comisionPct)
+            )
+          : bruto.mul(comisionPct);
+        montoOperacionUsdt = bruto;
       }
 
-      if (cantidadEjecutada.lte(0) || montoOperacionUsdt.lte(0)) {
+      if (!cantidadEjecutada.isFinite() || cantidadEjecutada.lte(0) || montoOperacionUsdt.lte(0)) {
         throw new Error('La orden no ejecutó cantidad o monto válido');
       }
 
       return await prisma.$transaction(async (tx) => {
         const saldoUsdtRow = await tx.botPortafolioVirtual.findUnique({
-          where: { bot_id_activo: { bot_id: req.botId, activo: 'USDT' } },
+          where: {
+            bot_id_activo_entorno: {
+              bot_id: req.botId,
+              activo: 'USDT',
+              entorno: this.entornoPaper,
+            },
+          },
         });
         const saldoUsdt = new Decimal(saldoUsdtRow?.saldo_disponible.toString() ?? '0');
 
         if (req.lado === 'BUY') {
-          const costoTotal = useTestnet
-            ? montoOperacionUsdt.plus(comisionUsdt)
-            : montoOperacionUsdt;
-
+          const costoTotal = montoOperacionUsdt.plus(comisionUsdt);
           if (saldoUsdt.lt(costoTotal)) {
-            throw new Error(`Saldo virtual insuficiente en USDT ($${saldoUsdt.toFixed(2)})`);
+            throw new Error(
+              `Saldo virtual insuficiente en USDT ($${saldoUsdt.toFixed(2)} < $${costoTotal.toFixed(2)})`
+            );
           }
 
-          // Descontar USDT
-          await tx.botPortafolioVirtual.update({
-            where: { bot_id_activo: { bot_id: req.botId, activo: 'USDT' } },
-            data: { saldo_disponible: saldoUsdt.minus(costoTotal).toNumber() },
+          await tx.botPortafolioVirtual.upsert({
+            where: {
+              bot_id_activo_entorno: {
+                bot_id: req.botId,
+                activo: 'USDT',
+                entorno: this.entornoPaper,
+              },
+            },
+            create: {
+              bot_id: req.botId,
+              activo: 'USDT',
+              entorno: this.entornoPaper,
+              saldo_disponible: saldoUsdt.minus(costoTotal).toNumber(),
+            },
+            update: {
+              saldo_disponible: saldoUsdt.minus(costoTotal).toNumber(),
+            },
           });
 
-          // Acreditar cripto con costo promedio ponderado
-          const saldoAssetRow = await tx.botPortafolioVirtual.findUnique({
-            where: { bot_id_activo: { bot_id: req.botId, activo: baseAsset } },
+          const assetRowTx = await tx.botPortafolioVirtual.findUnique({
+            where: {
+              bot_id_activo_entorno: {
+                bot_id: req.botId,
+                activo: baseAsset,
+                entorno: this.entornoPaper,
+              },
+            },
           });
 
-          const cantPrevia = new Decimal(saldoAssetRow?.saldo_disponible.toString() ?? '0');
-          const costoPrevio = new Decimal(saldoAssetRow?.costo_promedio_entrada.toString() ?? '0');
+          const cantPrevia = new Decimal(assetRowTx?.saldo_disponible.toString() ?? '0');
+          const costoPrevio = new Decimal(assetRowTx?.costo_promedio_entrada.toString() ?? '0');
+          const maxPrevio = new Decimal(assetRowTx?.max_precio_alcanzado.toString() ?? '0');
           const nuevaCant = cantPrevia.plus(cantidadEjecutada);
-          const nuevoCostoProm = nuevaCant.gt(0)
-            ? cantPrevia.mul(costoPrevio).plus(cantidadEjecutada.mul(precio)).div(nuevaCant)
-            : precio;
+          const nuevoCostoProm =
+            nuevaCant.gt(0) && cantPrevia.gt(0)
+              ? cantPrevia
+                  .mul(costoPrevio)
+                  .plus(cantidadEjecutada.mul(precio))
+                  .div(nuevaCant)
+              : precio;
+          const nuevoMaxPrecio = Decimal.max(maxPrevio, precio);
 
           await tx.botPortafolioVirtual.upsert({
-            where: { bot_id_activo: { bot_id: req.botId, activo: baseAsset } },
+            where: {
+              bot_id_activo_entorno: {
+                bot_id: req.botId,
+                activo: baseAsset,
+                entorno: this.entornoPaper,
+              },
+            },
             create: {
               bot_id: req.botId,
               activo: baseAsset,
+              entorno: this.entornoPaper,
               saldo_disponible: nuevaCant.toNumber(),
               costo_promedio_entrada: precio.toNumber(),
-              max_precio_alcanzado: precio.toNumber(),
+              max_precio_alcanzado: nuevoMaxPrecio.toNumber(),
             },
             update: {
               saldo_disponible: nuevaCant.toNumber(),
               costo_promedio_entrada: nuevoCostoProm.toNumber(),
-              max_precio_alcanzado: Decimal.max(
-                saldoAssetRow?.max_precio_alcanzado.toString() ?? '0',
-                precio
-              ).toNumber(),
+              max_precio_alcanzado: nuevoMaxPrecio.toNumber(),
             },
           });
 
@@ -257,27 +323,38 @@ export class PaperAdapter implements TradingAdapter {
         }
 
         // LADO SELL
-        const saldoAssetRow = await tx.botPortafolioVirtual.findUnique({
-          where: { bot_id_activo: { bot_id: req.botId, activo: baseAsset } },
+        const assetRowTx = await tx.botPortafolioVirtual.findUnique({
+          where: {
+            bot_id_activo_entorno: {
+              bot_id: req.botId,
+              activo: baseAsset,
+              entorno: this.entornoPaper,
+            },
+          },
         });
-        const cantDisponible = new Decimal(saldoAssetRow?.saldo_disponible.toString() ?? '0');
-        const costoEntrada = new Decimal(saldoAssetRow?.costo_promedio_entrada.toString() ?? '0');
+        const cantDisponible = new Decimal(assetRowTx?.saldo_disponible.toString() ?? '0');
+        const costoEntrada = new Decimal(assetRowTx?.costo_promedio_entrada.toString() ?? '0');
         const cantAVender = Decimal.min(cantidadEjecutada, cantDisponible);
 
         if (cantAVender.lte(0)) {
           throw new Error(`No hay saldo disponible de ${baseAsset} para vender`);
         }
 
-        const totalNeto = useTestnet
-          ? montoOperacionUsdt.minus(comisionUsdt)
-          : montoOperacionUsdt;
+        const totalNeto = montoOperacionUsdt.minus(comisionUsdt);
         const costoBase = cantAVender.mul(costoEntrada);
         const pnlRealizado = totalNeto.minus(costoBase);
 
-        const nuevaCantAsset = cantDisponible.minus(cantAVender);
+        const rawRestante = cantDisponible.minus(cantAVender);
+        const nuevaCantAsset = rawRestante.lte(POLVO_MINIMO_ACTIVO) ? new Decimal(0) : rawRestante;
 
         await tx.botPortafolioVirtual.update({
-          where: { bot_id_activo: { bot_id: req.botId, activo: baseAsset } },
+          where: {
+            bot_id_activo_entorno: {
+              bot_id: req.botId,
+              activo: baseAsset,
+              entorno: this.entornoPaper,
+            },
+          },
           data: {
             saldo_disponible: nuevaCantAsset.toNumber(),
             ...(nuevaCantAsset.lte(0)
@@ -287,10 +364,17 @@ export class PaperAdapter implements TradingAdapter {
         });
 
         await tx.botPortafolioVirtual.upsert({
-          where: { bot_id_activo: { bot_id: req.botId, activo: 'USDT' } },
+          where: {
+            bot_id_activo_entorno: {
+              bot_id: req.botId,
+              activo: 'USDT',
+              entorno: this.entornoPaper,
+            },
+          },
           create: {
             bot_id: req.botId,
             activo: 'USDT',
+            entorno: this.entornoPaper,
             saldo_disponible: saldoUsdt.plus(totalNeto).toNumber(),
           },
           update: {
@@ -333,25 +417,26 @@ export class PaperAdapter implements TradingAdapter {
         cantidad: 0,
         totalUsdt: 0,
         comisionUsdt: 0,
-        error: err instanceof Error ? err.message : 'Error ejecutando orden simulada',
+        error: err instanceof Error ? err.message : 'Error ejecutando orden pre-productiva',
       };
     }
   }
-
 }
-  function mapearEstadoBinance(status: string): 'EJECUTADA' | 'CANCELADA' | 'ERROR' | 'ENVIANDO' {
-    switch (status) {
-      case 'FILLED':
-        return 'EJECUTADA';
-      case 'CANCELED':
-      case 'EXPIRED':
-      case 'REJECTED':
-        return 'CANCELADA';
-      case 'PARTIALLY_FILLED':
-      case 'NEW':
-        return 'ENVIANDO';
-      default:
-        return 'ERROR';
-    }
+
+function mapearEstadoBinance(status: string): 'EJECUTADA' | 'CANCELADA' | 'ERROR' | 'ENVIANDO' {
+  switch (status) {
+    case 'FILLED':
+      return 'EJECUTADA';
+    case 'CANCELED':
+    case 'EXPIRED':
+    case 'REJECTED':
+      return 'CANCELADA';
+    case 'PARTIALLY_FILLED':
+    case 'NEW':
+      return 'ENVIANDO';
+    default:
+      return 'ERROR';
   }
+}
+
 export const paperAdapter = new PaperAdapter();

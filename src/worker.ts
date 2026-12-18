@@ -3,8 +3,14 @@ import { PrismaClient } from '@prisma/client';
 import { ENV } from './core/config/env';
 import { scannerService } from './core/scanner/ScannerService';
 import { executorService } from './core/executor/ExecutorService';
+import { marketData } from './core/market/MarketData';
 
 const prisma = new PrismaClient();
+
+let escaneandoEnCurso = false;
+let ejecutandoCicloEnCurso = false;
+let apagandoWorker = false;
+let ultimoReinicioProcesado: number | null = null;
 
 async function asegurarBotInicial(): Promise<string> {
   const existente = await prisma.botConfig.findFirst({
@@ -52,7 +58,15 @@ async function asegurarBotInicial(): Promise<string> {
 }
 
 async function loopScanner() {
+  if (apagandoWorker) return;
+
   let intervalo = Math.max(5000, ENV.SCANNER_INTERVAL_MS);
+  if (escaneandoEnCurso) {
+    setTimeout(() => void loopScanner(), intervalo);
+    return;
+  }
+
+  escaneandoEnCurso = true;
   try {
     const cfg = await prisma.botConfig.findFirst({ orderBy: { creado_en: 'asc' } });
     if (cfg?.scanner_interval_ms) {
@@ -63,33 +77,85 @@ async function loopScanner() {
   } catch (err) {
     console.error('[SCANNER] Error en ciclo:', err);
   } finally {
-    setTimeout(() => void loopScanner(), intervalo);
+    escaneandoEnCurso = false;
+    if (!apagandoWorker) {
+      setTimeout(() => void loopScanner(), intervalo);
+    }
   }
 }
 
 async function loopExecutor(botId: string) {
+  if (apagandoWorker) return;
+
   let intervalo = Math.max(5000, ENV.WORKER_HEARTBEAT_MS);
+  if (ejecutandoCicloEnCurso) {
+    setTimeout(() => void loopExecutor(botId), intervalo);
+    return;
+  }
+
+  ejecutandoCicloEnCurso = true;
   try {
     const cfg = await prisma.botConfig.findUnique({ where: { id: botId } });
     if (cfg?.worker_heartbeat_ms) {
       intervalo = Math.max(5000, cfg.worker_heartbeat_ms);
     }
+
+    // Detecta solicitud de reinicio enviada desde el botón en la UI
+    if (cfg?.reinicio_solicitado_en) {
+      const tsReinicio = cfg.reinicio_solicitado_en.getTime();
+      if (ultimoReinicioProcesado === null || tsReinicio > ultimoReinicioProcesado) {
+        ultimoReinicioProcesado = tsReinicio;
+        const nuevoModo = cfg.modo === 'LIVE' ? 'LIVE' : 'TESTNET';
+        console.log(`[WORKER] Reinicio solicitado desde la UI (${nuevoModo})...`);
+        await executorService.reiniciarWorker(botId, nuevoModo);
+      }
+    }
+
     await executorService.ejecutarCiclo(botId);
   } catch (err) {
     console.error('[EXECUTOR] Error en ciclo:', err);
   } finally {
-    setTimeout(() => void loopExecutor(botId), intervalo);
+    ejecutandoCicloEnCurso = false;
+    if (!apagandoWorker) {
+      setTimeout(() => void loopExecutor(botId), intervalo);
+    }
   }
 }
+
+async function apagarLimpiamente(senal: string): Promise<void> {
+  if (apagandoWorker) return;
+  apagandoWorker = true;
+  console.log(`\n[WORKER] Recibida señal ${senal}. Cerrando conexiones...`);
+  try {
+    marketData.cerrarStream();
+    await prisma.$disconnect();
+  } catch {
+    // Ignorar errores al desconectar
+  } finally {
+    process.exit(0);
+  }
+}
+
+process.on('SIGINT', () => void apagarLimpiamente('SIGINT'));
+process.on('SIGTERM', () => void apagarLimpiamente('SIGTERM'));
 
 async function iniciarWorker() {
   console.log('[WORKER] Iniciando Crypto Bot Worker 24/7...');
   const botId = await asegurarBotInicial();
 
+  // Guardamos el último timestamp previo para no disparar un reinicio viejo al arrancar
+  const cfgInicial = await prisma.botConfig.findUnique({ where: { id: botId } });
+  ultimoReinicioProcesado = cfgInicial?.reinicio_solicitado_en
+    ? cfgInicial.reinicio_solicitado_en.getTime()
+    : null;
+
   // 1. Crash Recovery obligatorio
   await executorService.reconciliarAlArrancar(botId);
 
-  // 2. Arrancar ambos bucles dinámicos leyendo intervalos de PostgreSQL
+  // 2. Activar monitor en tiempo real (Event-Driven por WebSocket)
+  executorService.iniciarMonitorTiempoReal(botId);
+
+  // 3. Arrancar ambos bucles dinámicos leyendo intervalos de PostgreSQL
   void loopScanner();
   void loopExecutor(botId);
 }
