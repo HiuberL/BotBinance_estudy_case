@@ -13,7 +13,7 @@ interface CacheEntry {
 const TTL_CACHE_MONEDA_MS = 6 * 60 * 60 * 1000; // 6 horas por moneda
 const MAX_CONSULTAS_DIA = 15; // Tope estricto diario para cuidar tu token
 const TIMEOUT_MS = 5000; // Si tarda más de 5s, se ignora y sigue el bot
-const MODELO_GEMINI = 'gemini-2.0-flash';
+const MODELO_GEMINI = 'gemini-2.5-flash';
 
 export class GeminiCoinAdvisor {
   private cache = new Map<string, CacheEntry>();
