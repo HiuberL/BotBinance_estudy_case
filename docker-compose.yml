@@ -36,8 +36,11 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-admin_bot}:${POSTGRES_PASSWORD:-bot_password_2026}@postgres:5432/${POSTGRES_DB:-cryptobot_db}?schema=public
-    ports:
-      - "3000:3000"
+    expose:
+      - "3000"
+    networks:
+      - default
+      - proxy_net
     deploy:
       resources:
         limits:
@@ -68,3 +71,7 @@ services:
 
 volumes:
   cryptobot_pg_data:
+
+networks:
+  proxy_net:
+    external: true
