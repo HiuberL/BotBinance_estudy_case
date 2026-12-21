@@ -16,6 +16,12 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
 
   web:
     build:
@@ -32,6 +38,12 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-admin_bot}:${POSTGRES_PASSWORD:-bot_password_2026}@postgres:5432/${POSTGRES_DB:-cryptobot_db}?schema=public
     ports:
       - "3000:3000"
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+        reservations:
+          memory: 256M
 
   worker:
     build:
@@ -47,6 +59,12 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-admin_bot}:${POSTGRES_PASSWORD:-bot_password_2026}@postgres:5432/${POSTGRES_DB:-cryptobot_db}?schema=public
     command: ["npx", "tsx", "src/worker.ts"]
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
 
 volumes:
   cryptobot_pg_data:
