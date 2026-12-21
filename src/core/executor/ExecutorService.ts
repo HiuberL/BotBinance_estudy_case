@@ -89,6 +89,15 @@ export class ExecutorService {
   }
 
   /**
+   * Calcula el monto máximo enviable en una compra USDT dejando margen
+   * para la comisión de Binance/simulada (y truncando hacia abajo a 2 decimales).
+   */
+  private calcularMaxInvertibleConComision(saldoDisponible: number, comisionPct: number): number {
+    const factorComision = 1 + (comisionPct / 100) * 1.5;
+    return Math.floor((saldoDisponible / factorComision) * 100) / 100;
+  }
+
+  /**
    * Monitor en tiempo real (Event-Driven): reacciona al instante a cada tick del WebSocket
    * sin esperar al worker_heartbeat_ms.
    */
@@ -407,7 +416,11 @@ export class ExecutorService {
 
           if (ordenesDcaHoy < bot.dcaMaxOrdenes) {
             const saldoUsdtDca = await adapter.obtenerSaldo(bot.id, 'USDT');
-            const montoDca = Math.min(6.5, saldoUsdtDca.disponible);
+            const maxDcaConComision = this.calcularMaxInvertibleConComision(
+              saldoUsdtDca.disponible,
+              bot.comisionSimuladaPct
+            );
+            const montoDca = Math.min(6.5, maxDcaConComision);
             if (montoDca >= 5.5) {
               const clientOrderId = this.buildClientOrderId(bot.id, 'BUY', activo);
               const compraDca = await adapter.ejecutarOrden({
@@ -630,13 +643,18 @@ export class ExecutorService {
       `Estrategia elegida para ${mejor.simbolo}: [${decision.estrategiaElegida}] — ${decision.motivo}`
     );
 
+    const maxInvertibleConComision = this.calcularMaxInvertibleConComision(
+      saldoUsdt.disponible,
+      bot.comisionSimuladaPct
+    );
+
     if (decision.estrategiaElegida === 'GRID') {
       const niveles = await gridStrategy.asegurarNivelesEnBD({
         bot,
         simbolo: mejor.simbolo,
         entorno,
         precioActual,
-        capitalParaSimbolo: Math.min(montoPorPosicion, saldoUsdt.disponible),
+        capitalParaSimbolo: Math.min(montoPorPosicion, maxInvertibleConComision),
         soporte: decision.soporte,
         resistencia: decision.resistencia,
       });
@@ -655,7 +673,7 @@ export class ExecutorService {
         return;
       }
 
-      const montoGrid = Math.min(Number(nivelCompra.monto_usdt), saldoUsdt.disponible);
+      const montoGrid = Math.min(Number(nivelCompra.monto_usdt), maxInvertibleConComision);
       const clientOrderId = this.buildClientOrderId(bot.id, 'BUY', mejor.simbolo);
       const compraGrid = await adapter.ejecutarOrden({
         botId: bot.id,
@@ -686,7 +704,10 @@ export class ExecutorService {
     }
 
     // BREAKOUT o DCA entrada inicial
-    const montoInvertir = Math.min(Math.max(montoPorPosicion, minimoSeguro), saldoUsdt.disponible);
+    const montoInvertir = Math.min(
+      Math.max(montoPorPosicion, minimoSeguro),
+      maxInvertibleConComision
+    );
     const clientOrderId = this.buildClientOrderId(bot.id, 'BUY', mejor.simbolo);
 
     await registrarLog(
