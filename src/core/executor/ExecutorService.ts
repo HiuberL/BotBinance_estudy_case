@@ -1,5 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import { marketData } from '../market/MarketData';
+import { sentimentService } from '../market/SentimentService';
+import { geminiCoinAdvisor } from '../ai/GeminiCoinAdvisor';
 import { paperAdapter } from '../adapters/PaperAdapter';
 import { liveAdapter } from '../adapters/LiveAdapter';
 import { ContextoBot, SaldoActivo, TradingAdapter } from '../types';
@@ -528,7 +530,7 @@ export class ExecutorService {
       }
     }
 
-    // PASO B: Diagnóstico, predicción pre-compra Pro (MTF + Régimen + OBI), estrategia y compra
+    // PASO B: Diagnóstico, predicción pre-compra Pro (MTF + Régimen + OBI), sentimiento, estrategia, Gemini y compra
     const riesgo = await riskManager.puedeAbrirPosicion(bot, posicionesAbiertas.length);
     if (!riesgo.permitido) {
       if (riesgo.activarCircuitBreaker) {
@@ -582,6 +584,9 @@ export class ExecutorService {
       );
       return;
     }
+
+    // Sentimiento macro (Fear & Greed Index con caché de 30 min)
+    const sentimiento = await sentimentService.obtenerSentimientoMercado();
 
     const timeframeMayor =
       bot.timeframe === '1h' || bot.timeframe === '4h' ? '4h' : '1h';
@@ -638,6 +643,22 @@ export class ExecutorService {
         continue; // Pasa a la siguiente candidata libre
       }
 
+      // Filtro de Sentimiento Global (Fear & Greed Index)
+      const filtroSentimiento = sentimentService.evaluarFiltroCompra(
+        sentimiento,
+        prediccion.probabilidadPct
+      );
+
+      if (!filtroSentimiento.permitido) {
+        await registrarLog(
+          bot.id,
+          'EXECUTOR',
+          'WARN',
+          `[${mejor.simbolo}] BLOQUEADO POR SENTIMIENTO: ${filtroSentimiento.motivo}`
+        );
+        continue; // Pasa a la siguiente candidata libre
+      }
+
       // El StrategyRouter elige la mejor estrategia para esta moneda
       const decision = await strategyRouter.decidirEstrategia({
         bot,
@@ -651,6 +672,26 @@ export class ExecutorService {
         'INFO',
         `Estrategia elegida para ${mejor.simbolo}: [${decision.estrategiaElegida}] — ${decision.motivo}`
       );
+
+      // Filtro opcional con Gemini (caché 6h, tope diario y fallback seguro)
+      const iaCheck = await geminiCoinAdvisor.evaluarMonedaAntesDeComprar({
+        simbolo: mejor.simbolo,
+        scoreScanner: mejor.score,
+        probabilidadPct: prediccion.probabilidadPct,
+        reglaFormada: prediccion.reglaFormada,
+        obiPct: libro.obi * 100,
+      });
+
+      await registrarLog(
+        bot.id,
+        'EXECUTOR',
+        iaCheck.permitir ? 'INFO' : 'WARN',
+        `[${mejor.simbolo}] GEMINI (${iaCheck.origen}): ${iaCheck.permitir ? 'APROBADA' : 'VETADA'} — ${iaCheck.motivo}`
+      );
+
+      if (!iaCheck.permitir) {
+        continue; // Salta esta moneda y prueba la siguiente candidata libre
+      }
 
       if (decision.estrategiaElegida === 'GRID') {
         const niveles = await gridStrategy.asegurarNivelesEnBD({
@@ -720,7 +761,7 @@ export class ExecutorService {
         bot.id,
         'EXECUTOR',
         'INFO',
-        `Enviando COMPRA ${mejor.simbolo} (${entorno} | ${decision.estrategiaElegida}) por $${montoInvertir.toFixed(2)} @ $${precioActual} (score ${mejor.score}, prob. ${prediccion.probabilidadPct}%, OBI ${(libro.obi * 100).toFixed(1)}%).`
+        `Enviando COMPRA ${mejor.simbolo} (${entorno} | ${decision.estrategiaElegida}) por $${montoInvertir.toFixed(2)} @ $${precioActual} (score ${mejor.score}, prob. ${prediccion.probabilidadPct}%, OBI ${(libro.obi * 100).toFixed(1)}%, F&G ${sentimiento.value}/100 ${sentimiento.clasificacionEs}).`
       );
 
       const compra = await adapter.ejecutarOrden({
@@ -730,7 +771,7 @@ export class ExecutorService {
         lado: 'BUY',
         montoUsdt: montoInvertir,
         precioReferencia: precioActual,
-        motivoSenal: `[${decision.estrategiaElegida}] Score ${mejor.score} | ${prediccion.reglaFormada}`,
+        motivoSenal: `[${decision.estrategiaElegida}] Score ${mejor.score} | ${prediccion.reglaFormada} | F&G ${sentimiento.value} (${sentimiento.clasificacionEs})`,
       });
 
       if (compra.ok) {
@@ -763,7 +804,7 @@ export class ExecutorService {
         bot.id,
         'EXECUTOR',
         'INFO',
-        `Sin compra (${entorno}): se evaluaron ${candidatasLibres.length} candidatas libres, ninguna pasó el filtro de predicción/estrategia.`
+        `Sin compra (${entorno}): se evaluaron ${candidatasLibres.length} candidatas libres, ninguna pasó el filtro de predicción/sentimiento/estrategia/IA.`
       );
     }
   }
