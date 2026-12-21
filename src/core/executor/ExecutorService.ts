@@ -571,8 +571,9 @@ export class ExecutorService {
     }
 
     const activosAbiertos = new Set(posicionesAbiertas.map((p) => `${p.activo.toUpperCase()}USDT`));
-    const mejor = candidatas.find((c) => !activosAbiertos.has(c.simbolo));
-    if (!mejor) {
+    const candidatasLibres = candidatas.filter((c) => !activosAbiertos.has(c.simbolo));
+
+    if (candidatasLibres.length === 0) {
       await registrarLog(
         bot.id,
         'EXECUTOR',
@@ -582,170 +583,187 @@ export class ExecutorService {
       return;
     }
 
-    const precioActual = await marketData.obtenerPrecioActual(mejor.simbolo, {
-      useTestnet,
-      ttlMs: velocidadMs,
-      maxEdadStreamMs: velocidadMs,
-    });
-
-    // PREDICCIÓN PRO (MTF + Régimen + Order Book Imbalance)
     const timeframeMayor =
       bot.timeframe === '1h' || bot.timeframe === '4h' ? '4h' : '1h';
-
-    const [velasCortas, velasMayores, libro] = await Promise.all([
-      marketData.obtenerVelas(mejor.simbolo, bot.timeframe, 60, {
-        useTestnet,
-        ttlMs: velocidadMs,
-      }),
-      marketData.obtenerVelas(mejor.simbolo, timeframeMayor, 60, {
-        useTestnet,
-        ttlMs: Math.max(velocidadMs, 60_000),
-      }),
-      marketData.obtenerOrderBookImbalance(mejor.simbolo, {
-        useTestnet: false, // Liquidez real pública de Binance
-        limit: 20,
-        ttlMs: Math.max(velocidadMs, 10_000),
-      }),
-    ]);
-
-    const prediccion = trendPredictor.evaluar({
-      velasCortas,
-      velasMayores,
-      precioActual,
-      obi: libro.obi,
-      takeProfitBasePct: takeProfitPct,
-      stopLossBasePct: stopLossPct,
-      probabilidadMinima: 55,
-    });
-
-    await registrarLog(
-      bot.id,
-      'EXECUTOR',
-      prediccion.permitirCompra ? 'INFO' : 'WARN',
-      `[${mejor.simbolo}] ${prediccion.reglaFormada} | ${prediccion.motivos.join(' · ')}`
-    );
-
-    if (!prediccion.permitirCompra) {
-      return;
-    }
-
-    // El StrategyRouter elige la mejor estrategia para esta moneda
-    const decision = await strategyRouter.decidirEstrategia({
-      bot,
-      simbolo: mejor.simbolo,
-      useTestnet,
-    });
-
-    await registrarLog(
-      bot.id,
-      'EXECUTOR',
-      'INFO',
-      `Estrategia elegida para ${mejor.simbolo}: [${decision.estrategiaElegida}] — ${decision.motivo}`
-    );
 
     const maxInvertibleConComision = this.calcularMaxInvertibleConComision(
       saldoUsdt.disponible,
       bot.comisionSimuladaPct
     );
 
-    if (decision.estrategiaElegida === 'GRID') {
-      const niveles = await gridStrategy.asegurarNivelesEnBD({
-        bot,
-        simbolo: mejor.simbolo,
-        entorno,
-        precioActual,
-        capitalParaSimbolo: Math.min(montoPorPosicion, maxInvertibleConComision),
-        soporte: decision.soporte,
-        resistencia: decision.resistencia,
+    let compraEjecutada = false;
+
+    for (const mejor of candidatasLibres) {
+      const precioActual = await marketData.obtenerPrecioActual(mejor.simbolo, {
+        useTestnet,
+        ttlMs: velocidadMs,
+        maxEdadStreamMs: velocidadMs,
       });
 
-      const nivelCompra = niveles.find(
-        (n) => n.estado === 'ESPERANDO_COMPRA' && precioActual <= Number(n.precio_compra)
+      // PREDICCIÓN PRO (MTF + Régimen + Order Book Imbalance)
+      const [velasCortas, velasMayores, libro] = await Promise.all([
+        marketData.obtenerVelas(mejor.simbolo, bot.timeframe, 60, {
+          useTestnet,
+          ttlMs: velocidadMs,
+        }),
+        marketData.obtenerVelas(mejor.simbolo, timeframeMayor, 60, {
+          useTestnet,
+          ttlMs: Math.max(velocidadMs, 60_000),
+        }),
+        marketData.obtenerOrderBookImbalance(mejor.simbolo, {
+          useTestnet: false, // Liquidez real pública de Binance
+          limit: 20,
+          ttlMs: Math.max(velocidadMs, 10_000),
+        }),
+      ]);
+
+      const prediccion = trendPredictor.evaluar({
+        velasCortas,
+        velasMayores,
+        precioActual,
+        obi: libro.obi,
+        takeProfitBasePct: takeProfitPct,
+        stopLossBasePct: stopLossPct,
+        probabilidadMinima: 55,
+      });
+
+      await registrarLog(
+        bot.id,
+        'EXECUTOR',
+        prediccion.permitirCompra ? 'INFO' : 'WARN',
+        `[${mejor.simbolo}] ${prediccion.reglaFormada} | ${prediccion.motivos.join(' · ')}`
       );
 
-      if (!nivelCompra) {
-        await registrarLog(
-          bot.id,
-          'EXECUTOR',
-          'INFO',
-          `GRID ${mejor.simbolo}: esperando precio en zona de compra (actual $${precioActual}).`
-        );
-        return;
+      if (!prediccion.permitirCompra) {
+        continue; // Pasa a la siguiente candidata libre
       }
 
-      const montoGrid = Math.min(Number(nivelCompra.monto_usdt), maxInvertibleConComision);
+      // El StrategyRouter elige la mejor estrategia para esta moneda
+      const decision = await strategyRouter.decidirEstrategia({
+        bot,
+        simbolo: mejor.simbolo,
+        useTestnet,
+      });
+
+      await registrarLog(
+        bot.id,
+        'EXECUTOR',
+        'INFO',
+        `Estrategia elegida para ${mejor.simbolo}: [${decision.estrategiaElegida}] — ${decision.motivo}`
+      );
+
+      if (decision.estrategiaElegida === 'GRID') {
+        const niveles = await gridStrategy.asegurarNivelesEnBD({
+          bot,
+          simbolo: mejor.simbolo,
+          entorno,
+          precioActual,
+          capitalParaSimbolo: Math.min(montoPorPosicion, maxInvertibleConComision),
+          soporte: decision.soporte,
+          resistencia: decision.resistencia,
+        });
+
+        const nivelCompra = niveles.find(
+          (n) => n.estado === 'ESPERANDO_COMPRA' && precioActual <= Number(n.precio_compra)
+        );
+
+        if (!nivelCompra) {
+          await registrarLog(
+            bot.id,
+            'EXECUTOR',
+            'INFO',
+            `GRID ${mejor.simbolo}: esperando precio en zona de compra (actual $${precioActual}). Probando siguiente candidata...`
+          );
+          continue; // Pasa a la siguiente candidata libre
+        }
+
+        const montoGrid = Math.min(Number(nivelCompra.monto_usdt), maxInvertibleConComision);
+        const clientOrderId = this.buildClientOrderId(bot.id, 'BUY', mejor.simbolo);
+        const compraGrid = await adapter.ejecutarOrden({
+          botId: bot.id,
+          clientOrderId,
+          simbolo: mejor.simbolo,
+          lado: 'BUY',
+          montoUsdt: montoGrid,
+          precioReferencia: precioActual,
+          motivoSenal: `GRID Nivel ${nivelCompra.nivel} @ $${precioActual} | ${prediccion.reglaFormada}`,
+        });
+
+        if (compraGrid.ok) {
+          await prisma.botGridNivel.update({
+            where: { id: nivelCompra.id },
+            data: {
+              estado: 'COMPRADO',
+              cantidad: compraGrid.cantidad,
+            },
+          });
+          await registrarLog(
+            bot.id,
+            'EXECUTOR',
+            'SUCCESS',
+            `GRID COMPRA ${mejor.simbolo} Nivel ${nivelCompra.nivel}: $${montoGrid.toFixed(2)} @ $${precioActual}`
+          );
+          compraEjecutada = true;
+          break;
+        }
+        continue;
+      }
+
+      // BREAKOUT o DCA entrada inicial
+      const montoInvertir = Math.min(
+        Math.max(montoPorPosicion, minimoSeguro),
+        maxInvertibleConComision
+      );
       const clientOrderId = this.buildClientOrderId(bot.id, 'BUY', mejor.simbolo);
-      const compraGrid = await adapter.ejecutarOrden({
+
+      await registrarLog(
+        bot.id,
+        'EXECUTOR',
+        'INFO',
+        `Enviando COMPRA ${mejor.simbolo} (${entorno} | ${decision.estrategiaElegida}) por $${montoInvertir.toFixed(2)} @ $${precioActual} (score ${mejor.score}, prob. ${prediccion.probabilidadPct}%, OBI ${(libro.obi * 100).toFixed(1)}%).`
+      );
+
+      const compra = await adapter.ejecutarOrden({
         botId: bot.id,
         clientOrderId,
         simbolo: mejor.simbolo,
         lado: 'BUY',
-        montoUsdt: montoGrid,
+        montoUsdt: montoInvertir,
         precioReferencia: precioActual,
-        motivoSenal: `GRID Nivel ${nivelCompra.nivel} @ $${precioActual} | ${prediccion.reglaFormada}`,
+        motivoSenal: `[${decision.estrategiaElegida}] Score ${mejor.score} | ${prediccion.reglaFormada}`,
       });
 
-      if (compraGrid.ok) {
-        await prisma.botGridNivel.update({
-          where: { id: nivelCompra.id },
-          data: {
-            estado: 'COMPRADO',
-            cantidad: compraGrid.cantidad,
+      if (compra.ok) {
+        await prisma.botWatchlist.updateMany({
+          where: {
+            OR: [{ id: mejor.id }, { simbolo: mejor.simbolo }],
           },
+          data: { estado: 'OPERADA' },
         });
         await registrarLog(
           bot.id,
           'EXECUTOR',
           'SUCCESS',
-          `GRID COMPRA ${mejor.simbolo} Nivel ${nivelCompra.nivel}: $${montoGrid.toFixed(2)} @ $${precioActual}`
+          `COMPRA ${mejor.simbolo} (${decision.estrategiaElegida}) ejecutada: $${montoInvertir.toFixed(2)} @ $${precioActual}`
+        );
+        compraEjecutada = true;
+        break;
+      } else {
+        await registrarLog(
+          bot.id,
+          'EXECUTOR',
+          'ERROR',
+          `Error comprando ${mejor.simbolo} (${entorno}): ${compra.error}`
         );
       }
-      return;
     }
 
-    // BREAKOUT o DCA entrada inicial
-    const montoInvertir = Math.min(
-      Math.max(montoPorPosicion, minimoSeguro),
-      maxInvertibleConComision
-    );
-    const clientOrderId = this.buildClientOrderId(bot.id, 'BUY', mejor.simbolo);
-
-    await registrarLog(
-      bot.id,
-      'EXECUTOR',
-      'INFO',
-      `Enviando COMPRA ${mejor.simbolo} (${entorno} | ${decision.estrategiaElegida}) por $${montoInvertir.toFixed(2)} @ $${precioActual} (score ${mejor.score}, prob. ${prediccion.probabilidadPct}%, OBI ${(libro.obi * 100).toFixed(1)}%).`
-    );
-
-    const compra = await adapter.ejecutarOrden({
-      botId: bot.id,
-      clientOrderId,
-      simbolo: mejor.simbolo,
-      lado: 'BUY',
-      montoUsdt: montoInvertir,
-      precioReferencia: precioActual,
-      motivoSenal: `[${decision.estrategiaElegida}] Score ${mejor.score} | ${prediccion.reglaFormada}`,
-    });
-
-    if (compra.ok) {
-      await prisma.botWatchlist.updateMany({
-        where: {
-          OR: [{ id: mejor.id }, { simbolo: mejor.simbolo }],
-        },
-        data: { estado: 'OPERADA' },
-      });
+    if (!compraEjecutada) {
       await registrarLog(
         bot.id,
         'EXECUTOR',
-        'SUCCESS',
-        `COMPRA ${mejor.simbolo} (${decision.estrategiaElegida}) ejecutada: $${montoInvertir.toFixed(2)} @ $${precioActual}`
-      );
-    } else {
-      await registrarLog(
-        bot.id,
-        'EXECUTOR',
-        'ERROR',
-        `Error comprando ${mejor.simbolo} (${entorno}): ${compra.error}`
+        'INFO',
+        `Sin compra (${entorno}): se evaluaron ${candidatasLibres.length} candidatas libres, ninguna pasó el filtro de predicción/estrategia.`
       );
     }
   }
