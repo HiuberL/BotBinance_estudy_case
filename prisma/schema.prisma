@@ -31,7 +31,7 @@ model BotConfig {
   scanner_interval_ms    Int                    @default(60000)
   min_market_cap_usd     Decimal                @default(5000000) @db.Decimal(18, 8)
   min_volumen_24h_usd    Decimal                @default(300000) @db.Decimal(18, 8)
-  max_spread_pct         Decimal                @default(0.15) @db.Decimal(10, 8)
+  max_spread_pct         Decimal                @default(0.15) @db.Decimal(18, 8)
   max_caida_24h_pct      Decimal                @default(-10) @db.Decimal(24, 8)
 
   // Salidas (Momentum / Breakout)
@@ -80,7 +80,7 @@ model BotWatchlist {
   precio_actual   Decimal         @db.Decimal(24, 8)
   market_cap_usd  Decimal?        @db.Decimal(20, 2)
   volumen_24h_usd Decimal?        @db.Decimal(20, 2)
-  spread_pct      Decimal?        @db.Decimal(10, 8)
+  spread_pct      Decimal?        @db.Decimal(18, 8)
   rsi_14          Decimal?        @db.Decimal(24, 8)
   ema_50          Decimal?        @db.Decimal(24, 8)
   ema_200         Decimal?        @db.Decimal(24, 8)
@@ -89,7 +89,7 @@ model BotWatchlist {
   estado          EstadoWatchlist @default(OBSERVANDO)
   motivo          String?
   evaluado_en     DateTime        @default(now())
-  cambio_24h_pct  Decimal?        @db.Decimal(10, 8)
+  cambio_24h_pct  Decimal?        @db.Decimal(18, 8)
 
   @@index([score(sort: Desc), evaluado_en(sort: Desc)])
   @@index([simbolo])
