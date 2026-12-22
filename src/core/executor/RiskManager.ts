@@ -18,7 +18,10 @@ export class RiskManager {
    */
   async verificarCircuitBreakerBTC(bot: ContextoBot): Promise<DecisionRiesgo> {
     try {
-      const velasBTC = await marketData.obtenerVelas('BTCUSDT', '1h', 3);
+      const velasBTC = await marketData.obtenerVelas('BTCUSDT', '1h', 3,{
+        useTestnet: false,
+        ttlMs: 60_000
+      });
       if (velasBTC.length < 2) {
         return { permitido: true, motivo: 'Sin datos suficientes de BTC para Circuit Breaker' };
       }
