@@ -17,6 +17,7 @@ export interface PrediccionCompra {
   reglaFormada: string;
   motivos: string[];
   entradaSugerida: number;
+  esperarPullback: boolean;
   tpSugeridoPct: number;
   slSugeridoPct: number;
 }
@@ -49,6 +50,69 @@ export class TrendPredictor {
     return 'RANGO';
   }
 
+  /**
+   * Decide el precio óptimo de entrada para evitar comprar en picos (mechas altas).
+   */
+  private calcularEntradaSugerida(params: {
+    precioActual: number;
+    velasCerradas: VelaOHLCV[];
+    regimen: RegimenMercado;
+    ema9: number | null;
+    rvol: number | null;
+  }): { entradaSugerida: number; esperarPullback: boolean; notaEntrada: string } {
+    const { precioActual, velasCerradas, regimen, ema9, rvol } = params;
+
+    // 1. Si hay ruptura con mucho volumen (RVOL >= 1.5), permitimos entrada inmediata
+    if (regimen === 'TENDENCIA_ALCISTA' && rvol !== null && rvol >= 1.5) {
+      return {
+        entradaSugerida: precioActual,
+        esperarPullback: false,
+        notaEntrada: `Entrada directa (ruptura con RVOL ${rvol}x)`,
+      };
+    }
+
+    // 2. Si el precio está muy estirado por encima de la EMA9 (> 0.8%), esperar pullback
+    if (ema9 !== null && precioActual > ema9 * 1.008) {
+      const objetivoEma = ema9 * 1.001; // Ligeramente arriba de EMA9 para asegurar ejecución
+      const maxDescuento = precioActual * 0.985; // No esperar más de -1.5%
+      const objetivo = Math.max(objetivoEma, maxDescuento);
+      return {
+        entradaSugerida: Number(objetivo.toFixed(8)),
+        esperarPullback: true,
+        notaEntrada: `Precio estirado sobre EMA9; esperar pullback @ $${objetivo.toFixed(4)}`,
+      };
+    }
+
+    // 3. En alta volatilidad, exigir un pequeño descuento (-0.8%)
+    if (regimen === 'ALTA_VOLATILIDAD') {
+      const objetivo = precioActual * 0.992;
+      return {
+        entradaSugerida: Number(objetivo.toFixed(8)),
+        esperarPullback: true,
+        notaEntrada: `Alta volatilidad; esperar descuento (-0.8%) @ $${objetivo.toFixed(4)}`,
+      };
+    }
+
+    // 4. En rango, apoyarse en el soporte reciente (mínimo de las últimas 6 velas)
+    if (regimen === 'RANGO' && velasCerradas.length >= 6) {
+      const soporteCorto = Math.min(...velasCerradas.slice(-6).map((v) => v.low));
+      if (precioActual > soporteCorto * 1.008) {
+        const objetivo = Math.max(soporteCorto * 1.002, precioActual * 0.993);
+        return {
+          entradaSugerida: Number(objetivo.toFixed(8)),
+          esperarPullback: true,
+          notaEntrada: `En rango; esperar apoyo en soporte @ $${objetivo.toFixed(4)}`,
+        };
+      }
+    }
+
+    return {
+      entradaSugerida: precioActual,
+      esperarPullback: false,
+      notaEntrada: `Buena zona de entrada @ $${precioActual.toFixed(4)}`,
+    };
+  }
+
   evaluar(params: {
     velasCortas: VelaOHLCV[];
     velasMayores?: VelaOHLCV[]; // Ej: 1h o 4h
@@ -78,6 +142,7 @@ export class TrendPredictor {
         reglaFormada: 'Datos insuficientes para predecir tendencia (< 25 velas).',
         motivos: ['Histórico insuficiente'],
         entradaSugerida: precioActual,
+        esperarPullback: false,
         tpSugeridoPct: takeProfitBasePct,
         slSugeridoPct: stopLossBasePct,
       };
@@ -208,6 +273,16 @@ export class TrendPredictor {
       probabilidadPct >= probabilidadMinima &&
       obi >= -0.05; // Bloquea si el libro está cargado de vendedores
 
+    // Cálculo del mejor precio de entrada
+    const { entradaSugerida, esperarPullback, notaEntrada } = this.calcularEntradaSugerida({
+      precioActual,
+      velasCerradas: cerradas,
+      regimen,
+      ema9,
+      rvol,
+    });
+    motivos.push(notaEntrada);
+
     // Ajuste dinámico de TP/SL según convicción y régimen
     const tpSugeridoPct =
       probabilidadPct >= 82 && regimen === 'TENDENCIA_ALCISTA'
@@ -222,7 +297,7 @@ export class TrendPredictor {
         : stopLossBasePct;
 
     const reglaFormada = permitirCompra
-      ? `REGLA: Comprar ${precioActual.toFixed(4)} | ${tendencia} (${probabilidadPct}%) | OBI ${(obi * 100).toFixed(1)}% | TP +${tpSugeridoPct}% | SL ${slSugeridoPct}%`
+      ? `REGLA: Comprar ${esperarPullback ? `en pullback $${entradaSugerida.toFixed(4)} (actual $${precioActual.toFixed(4)})` : `$${precioActual.toFixed(4)}`} | ${tendencia} (${probabilidadPct}%) | OBI ${(obi * 100).toFixed(1)}% | TP +${tpSugeridoPct}% | SL ${slSugeridoPct}%`
       : `BLOQUEO: ${tendencia} (${probabilidadPct}% < ${probabilidadMinima}%) | ${regimen} | OBI ${(obi * 100).toFixed(1)}%`;
 
     return {
@@ -233,7 +308,8 @@ export class TrendPredictor {
       obi,
       reglaFormada,
       motivos,
-      entradaSugerida: precioActual,
+      entradaSugerida,
+      esperarPullback,
       tpSugeridoPct,
       slSugeridoPct,
     };

@@ -34,7 +34,7 @@ export class ExecutorService {
     return bot.modo === 'LIVE' ? liveAdapter : paperAdapter;
   }
 
-  private resolverUseTestnetPorModo(modo: ContextoBot['modo']): boolean {
+  private resolverUseTestnetPorModo(_modo: ContextoBot['modo']): boolean {
     return false;
   }
 
@@ -102,7 +102,7 @@ export class ExecutorService {
   /**
    * Obtiene el último motivo registrado en BD que disparó el CIRCUIT_BREAKER.
    */
-    private async obtenerUltimoMotivoCircuitBreaker(botId: string): Promise<string> {
+  private async obtenerUltimoMotivoCircuitBreaker(botId: string): Promise<string> {
     try {
       const log = await prisma.botLog.findFirst({
         where: {
@@ -126,6 +126,7 @@ export class ExecutorService {
       return 'No se pudo consultar el motivo previo en botLog.';
     }
   }
+
   /**
    * Monitor en tiempo real (Event-Driven): reacciona al instante a cada tick del WebSocket
    * y valida el precio real antes de disparar Take Profit o Stop Loss.
@@ -793,6 +794,17 @@ export class ExecutorService {
           'EXECUTOR',
           'WARN',
           `[${mejor.simbolo}] BLOQUEADO POR SENTIMIENTO: ${filtroSentimiento.motivo}`
+        );
+        continue; // Pasa a la siguiente candidata libre
+      }
+
+      // Esperar el pullback si el TrendPredictor sugiere un mejor precio de entrada
+      if (prediccion.esperarPullback && precioActual > prediccion.entradaSugerida) {
+        await registrarLog(
+          bot.id,
+          'EXECUTOR',
+          'INFO',
+          `[${mejor.simbolo}] Esperando mejor precio de entrada: actual $${precioActual.toFixed(4)} > objetivo $${prediccion.entradaSugerida.toFixed(4)}`
         );
         continue; // Pasa a la siguiente candidata libre
       }
