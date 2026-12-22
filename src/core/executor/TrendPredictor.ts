@@ -51,7 +51,8 @@ export class TrendPredictor {
   }
 
   /**
-   * Decide el precio óptimo de entrada para evitar comprar en picos (mechas altas).
+   * Decide el precio óptimo de entrada para evitar comprar en picos (mechas altas),
+   * sin quedarse fuera de movimientos con momentum confirmado.
    */
   private calcularEntradaSugerida(params: {
     precioActual: number;
@@ -62,24 +63,35 @@ export class TrendPredictor {
   }): { entradaSugerida: number; esperarPullback: boolean; notaEntrada: string } {
     const { precioActual, velasCerradas, regimen, ema9, rvol } = params;
 
-    // 1. Si hay ruptura con mucho volumen (RVOL >= 1.5), permitimos entrada inmediata
-    if (regimen === 'TENDENCIA_ALCISTA' && rvol !== null && rvol >= 1.5) {
+    // 1. Entrada directa si hay volumen (RVOL >= 1.2) O la última vela es verde con cuerpo fuerte (poca mecha)
+    const ultimaVela = velasCerradas[velasCerradas.length - 1];
+    const rangoVela = ultimaVela ? ultimaVela.high - ultimaVela.low : 0;
+    const cuerpoVerdeFuerte =
+      ultimaVela &&
+      ultimaVela.close > ultimaVela.open &&
+      rangoVela > 0 &&
+      (ultimaVela.close - ultimaVela.open) / rangoVela >= 0.65;
+
+    if (
+      (regimen === 'TENDENCIA_ALCISTA' && rvol !== null && rvol >= 1.2) ||
+      (cuerpoVerdeFuerte && rvol !== null && rvol >= 1.0)
+    ) {
       return {
         entradaSugerida: precioActual,
         esperarPullback: false,
-        notaEntrada: `Entrada directa (ruptura con RVOL ${rvol}x)`,
+        notaEntrada: `Entrada directa (momentum confirmado: RVOL ${rvol ?? 'N/A'}x)`,
       };
     }
 
-    // 2. Si el precio está muy estirado por encima de la EMA9 (> 0.8%), esperar pullback
-    if (ema9 !== null && precioActual > ema9 * 1.008) {
-      const objetivoEma = ema9 * 1.001; // Ligeramente arriba de EMA9 para asegurar ejecución
-      const maxDescuento = precioActual * 0.985; // No esperar más de -1.5%
+    // 2. Solo esperar pullback si está REALMENTE muy estirada (> 1.5% sobre EMA9)
+    if (ema9 !== null && precioActual > ema9 * 1.015) {
+      const objetivoEma = ema9 * 1.003; // Un poco más arriba para facilitar el fill
+      const maxDescuento = precioActual * 0.99; // No esperar más de -1.0%
       const objetivo = Math.max(objetivoEma, maxDescuento);
       return {
         entradaSugerida: Number(objetivo.toFixed(8)),
         esperarPullback: true,
-        notaEntrada: `Precio estirado sobre EMA9; esperar pullback @ $${objetivo.toFixed(4)}`,
+        notaEntrada: `Precio muy estirado sobre EMA9; esperar leve pullback @ $${objetivo.toFixed(4)}`,
       };
     }
 

@@ -807,13 +807,17 @@ export class ExecutorService {
         continue; // Pasa a la siguiente candidata libre
       }
 
-      // Esperar el pullback si el TrendPredictor sugiere un mejor precio de entrada
-      if (prediccion.esperarPullback && precioActual > prediccion.entradaSugerida) {
+      // Esperar el pullback si el TrendPredictor sugiere un mejor precio de entrada (con 0.3% de tolerancia)
+      const toleranciaEntrada = 1.003;
+      if (
+        prediccion.esperarPullback &&
+        precioActual > prediccion.entradaSugerida * toleranciaEntrada
+      ) {
         await registrarLog(
           bot.id,
           'EXECUTOR',
           'INFO',
-          `[${mejor.simbolo}] Esperando mejor precio de entrada: actual $${precioActual.toFixed(4)} > objetivo $${prediccion.entradaSugerida.toFixed(4)}`
+          `[${mejor.simbolo}] Esperando mejor precio de entrada: actual $${precioActual.toFixed(4)} > objetivo $${(prediccion.entradaSugerida * toleranciaEntrada).toFixed(4)}`
         );
         continue; // Pasa a la siguiente candidata libre
       }
