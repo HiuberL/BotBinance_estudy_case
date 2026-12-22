@@ -420,7 +420,7 @@ export class ExecutorService {
     const takeProfitPct = Number(config.take_profit_pct ?? 5);
     const stopLossPct = Number(config.stop_loss_pct ?? -3);
     const pisoVentaPct = Number(config.piso_venta_pct ?? -15);
-    const trailingRetrocesoPct = -0.5;
+    const trailingRetrocesoPct = -1.0;
 
     const adapter = this.getAdapter(bot);
     const saldos = await adapter.obtenerTodosLosSaldos(bot.id);
@@ -557,6 +557,15 @@ export class ExecutorService {
                 precioReferencia: precioActual,
                 motivoSenal: `DCA Escalonado #${ordenesDcaHoy + 1}: caída ${cambioPrecioPct.toFixed(2)}% <= ${bot.dcaCaidaPct}%`,
               });
+
+              // Reiniciar max_precio_alcanzado tras un DCA para evitar que el Trailing Stop use un pico viejo
+              if (compraDca.ok) {
+                await prisma.botPortafolioVirtual.updateMany({
+                  where: { bot_id: bot.id, activo, entorno },
+                  data: { max_precio_alcanzado: precioActual },
+                });
+              }
+
               await registrarLog(
                 bot.id,
                 'EXECUTOR',
@@ -608,7 +617,7 @@ export class ExecutorService {
             trailingDistancePct: Math.abs(trailingRetrocesoPct),
             stopLossPct: Math.abs(stopLossPct),
           });
-          if (salida.vender) {
+          if (salida.vender && !caidaExtrema) {
             debeVender = true;
             motivoSalida = salida.motivo;
             await registrarLog(

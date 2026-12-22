@@ -18,9 +18,9 @@ export class RiskManager {
    */
   async verificarCircuitBreakerBTC(bot: ContextoBot): Promise<DecisionRiesgo> {
     try {
-      const velasBTC = await marketData.obtenerVelas('BTCUSDT', '1h', 3,{
+      const velasBTC = await marketData.obtenerVelas('BTCUSDT', '1h', 3, {
         useTestnet: false,
-        ttlMs: 60_000
+        ttlMs: 60_000,
       });
       if (velasBTC.length < 2) {
         return { permitido: true, motivo: 'Sin datos suficientes de BTC para Circuit Breaker' };
@@ -147,11 +147,16 @@ export class RiskManager {
     const trailingDist = Math.abs(params.trailingDistancePct ?? 1.5);
     const stopLoss = Math.abs(params.stopLossPct ?? 3.0);
 
-    // 1. Trailing Stop (asegura ganancia si ya alcanzó el umbral y retrocede desde el máximo)
-    if (gananciaPicoPct.gte(trailingAct) && retrocesoDesdePicoPct.gte(trailingDist)) {
+    // 1. Trailing Stop (asegura ganancia solo si ya alcanzó el umbral, retrocede desde el máximo y sigue en positivo)
+    if (
+      gananciaPicoPct.gte(trailingAct) &&
+      retrocesoDesdePicoPct.gte(trailingDist) &&
+      gananciaActualPct.gt(0)
+    ) {
+      const signo = gananciaActualPct.gte(0) ? '+' : '';
       return {
         vender: true,
-        motivo: `Trailing Stop ejecutado: pico +${gananciaPicoPct.toFixed(2)}%, salida en +${gananciaActualPct.toFixed(2)}%`,
+        motivo: `Trailing Stop ejecutado: pico +${gananciaPicoPct.toFixed(2)}%, salida en ${signo}${gananciaActualPct.toFixed(2)}%`,
       };
     }
 
