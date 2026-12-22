@@ -13,7 +13,7 @@ model BotConfig {
   modo                   ModoTrading            @default(PAPER)
   estado                 EstadoBot              @default(PAUSADO)
   estrategia             EstrategiaBot          @default(AUTO)
-  capital_asignado       Decimal                @@db.Decimal(18, 8)
+  capital_asignado       Decimal                @db.Decimal(18, 8)
   max_posiciones         Int                    @default(3)
   max_perdida_diaria_p   Decimal                @default(3.0) @db.Decimal(5, 2)
   circuit_breaker_pct    Decimal                @default(5.0) @db.Decimal(5, 2)
@@ -29,8 +29,8 @@ model BotConfig {
   // Scanner y Caché
   market_cap_ttl_ms      Int                    @default(300000)
   scanner_interval_ms    Int                    @default(60000)
-  min_market_cap_usd     Decimal                @default(5000000) @@db.Decimal(18, 8)
-  min_volumen_24h_usd    Decimal                @default(300000) @@db.Decimal(18, 8)
+  min_market_cap_usd     Decimal                @default(5000000) @db.Decimal(18, 8)
+  min_volumen_24h_usd    Decimal                @default(300000) @db.Decimal(18, 8)
   max_spread_pct         Decimal                @default(0.15) @db.Decimal(10, 8)
   max_caida_24h_pct      Decimal                @default(-10) @db.Decimal(24, 8)
 
@@ -63,7 +63,7 @@ model BotGridNivel {
   nivel          Int
   precio_compra  Decimal           @db.Decimal(24, 8)
   precio_venta   Decimal           @db.Decimal(24, 8)
-  monto_usdt     Decimal           @@db.Decimal(18, 8)
+  monto_usdt     Decimal           @db.Decimal(18, 8)
   cantidad       Decimal           @default(0) @db.Decimal(24, 8)
   estado         EstadoGridNivel   @default(ESPERANDO_COMPRA)
   creado_en      DateTime          @default(now())
@@ -106,9 +106,9 @@ model BotOrden {
   estado            EstadoOrden @default(ENVIANDO)
   precio_ejecucion  Decimal     @db.Decimal(24, 8)
   cantidad          Decimal     @db.Decimal(24, 8)
-  total_usdt        Decimal     @@db.Decimal(18, 8)
+  total_usdt        Decimal     @db.Decimal(18, 8)
   comision_usdt     Decimal     @default(0) @db.Decimal(18, 6)
-  pnl_realizado     Decimal?    @@db.Decimal(18, 8)
+  pnl_realizado     Decimal?    @db.Decimal(18, 8)
   motivo_senal      String?
   creado_en         DateTime    @default(now())
   bot               BotConfig   @relation(fields: [bot_id], references: [id], onDelete: Cascade)
