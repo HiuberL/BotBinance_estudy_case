@@ -129,13 +129,13 @@ export class ExecutorService {
         const cantidad = Number(pos.saldo_disponible);
         if (cantidad * precioActual < VALOR_MINIMO_POSICION_USD) return;
 
-        const roiPct = ((precioActual - precioEntrada) / precioEntrada) * 100;
+        const cambioPrecioPct = ((precioActual - precioEntrada) / precioEntrada) * 100;
         const takeProfitPct = Number(config.take_profit_pct ?? 5);
         const stopLossPct = Number(config.stop_loss_pct ?? -3);
         const pisoVentaPct = Number(config.piso_venta_pct ?? -15);
 
-        const esTP = roiPct >= takeProfitPct;
-        const esSL = roiPct <= stopLossPct && roiPct >= pisoVentaPct;
+        const esTP = cambioPrecioPct >= takeProfitPct;
+        const esSL = cambioPrecioPct <= stopLossPct && cambioPrecioPct >= pisoVentaPct;
 
         if (!esTP && !esSL) return;
 
@@ -144,8 +144,8 @@ export class ExecutorService {
           const bot = this.mapConfigToContext(config);
           const adapter = this.getAdapter(bot);
           const motivo = esTP
-            ? `TAKE PROFIT WS: +${roiPct.toFixed(2)}% >= +${takeProfitPct}%`
-            : `STOP LOSS WS: ${roiPct.toFixed(2)}% <= ${stopLossPct}%`;
+            ? `TAKE PROFIT WS (subida): +${cambioPrecioPct.toFixed(2)}% >= +${takeProfitPct}%`
+            : `STOP LOSS WS (caída): ${cambioPrecioPct.toFixed(2)}% <= ${stopLossPct}%`;
 
           await registrarLog(
             botId,
@@ -349,7 +349,7 @@ export class ExecutorService {
       }
     }
 
-    // PASO A: Gestionar posiciones abiertas (Salidas TP fijo / Stop Loss / DCA)
+    // PASO A: Gestionar posiciones abiertas (Salidas por % de subida/caída del precio / DCA)
     for (const pos of posicionesAbiertas) {
       const activo = pos.activo.toUpperCase();
       const simbolo = `${activo}USDT`;
@@ -374,27 +374,27 @@ export class ExecutorService {
         }
 
         const precioEntrada = pos.costoPromedioEntrada ?? 0;
-        const roiPct =
+        const cambioPrecioPct =
           precioEntrada > 0 ? ((precioActual - precioEntrada) / precioEntrada) * 100 : 0;
 
         // Log de proximidad a Take Profit / Stop Loss para diagnóstico en tiempo real
         if (precioEntrada > 0) {
-          const cercaTP = roiPct >= takeProfitPct * 0.7 && roiPct < takeProfitPct;
-          const cercaSL = roiPct <= stopLossPct * 0.7 && roiPct > stopLossPct;
+          const cercaTP = cambioPrecioPct >= takeProfitPct * 0.7 && cambioPrecioPct < takeProfitPct;
+          const cercaSL = cambioPrecioPct <= stopLossPct * 0.7 && cambioPrecioPct > stopLossPct;
 
           if (cercaTP) {
             await registrarLog(
               bot.id,
               'EXECUTOR',
               'INFO',
-              `[${simbolo}] ACERCÁNDOSE A TAKE PROFIT: ROI ${roiPct.toFixed(2)}% (meta +${takeProfitPct}%). Entrada $${precioEntrada.toFixed(4)} → Actual $${precioActual.toFixed(4)}`
+              `[${simbolo}] ACERCÁNDOSE A TAKE PROFIT: subida ${cambioPrecioPct.toFixed(2)}% (meta +${takeProfitPct}%). Entrada $${precioEntrada.toFixed(4)} → Actual $${precioActual.toFixed(4)}`
             );
           } else if (cercaSL) {
             await registrarLog(
               bot.id,
               'EXECUTOR',
               'WARN',
-              `[${simbolo}] ACERCÁNDOSE A STOP LOSS: ROI ${roiPct.toFixed(2)}% (límite ${stopLossPct}%). Entrada $${precioEntrada.toFixed(4)} → Actual $${precioActual.toFixed(4)}`
+              `[${simbolo}] ACERCÁNDOSE A STOP LOSS: caída ${cambioPrecioPct.toFixed(2)}% (límite ${stopLossPct}%). Entrada $${precioEntrada.toFixed(4)} → Actual $${precioActual.toFixed(4)}`
             );
           }
         }
@@ -403,8 +403,8 @@ export class ExecutorService {
         if (
           (bot.estrategia === 'DCA' || bot.estrategia === 'AUTO') &&
           precioEntrada > 0 &&
-          roiPct <= bot.dcaCaidaPct &&
-          roiPct > pisoVentaPct
+          cambioPrecioPct <= bot.dcaCaidaPct &&
+          cambioPrecioPct > pisoVentaPct
         ) {
           const ordenesDcaHoy = await prisma.botOrden.count({
             where: {
@@ -432,7 +432,7 @@ export class ExecutorService {
                 lado: 'BUY',
                 montoUsdt: montoDca,
                 precioReferencia: precioActual,
-                motivoSenal: `DCA Escalonado #${ordenesDcaHoy + 1}: caída ${roiPct.toFixed(2)}% <= ${bot.dcaCaidaPct}%`,
+                motivoSenal: `DCA Escalonado #${ordenesDcaHoy + 1}: caída ${cambioPrecioPct.toFixed(2)}% <= ${bot.dcaCaidaPct}%`,
               });
               await registrarLog(
                 bot.id,
@@ -445,36 +445,36 @@ export class ExecutorService {
           }
         }
 
-        const caidaExtrema = precioEntrada > 0 && roiPct < pisoVentaPct;
+        const caidaExtrema = precioEntrada > 0 && cambioPrecioPct < pisoVentaPct;
 
         let debeVender = false;
         let motivoSalida = '';
 
-        // 1. Take Profit directo: vende en cuanto alcanza o supera el % configurado
-        if (precioEntrada > 0 && roiPct >= takeProfitPct) {
+        // 1. Take Profit directo por % de subida del precio
+        if (precioEntrada > 0 && cambioPrecioPct >= takeProfitPct) {
           debeVender = true;
-          motivoSalida = `TAKE PROFIT alcanzado: +${roiPct.toFixed(2)}% >= +${takeProfitPct}%`;
+          motivoSalida = `TAKE PROFIT alcanzado: subida +${cambioPrecioPct.toFixed(2)}% >= +${takeProfitPct}%`;
           await registrarLog(
             bot.id,
             'EXECUTOR',
             'INFO',
-            `[${simbolo}] TAKE PROFIT DISPARADO (+${roiPct.toFixed(2)}% >= +${takeProfitPct}%). Iniciando VENTA @ $${precioActual.toFixed(4)}...`
+            `[${simbolo}] TAKE PROFIT DISPARADO (+${cambioPrecioPct.toFixed(2)}% >= +${takeProfitPct}%). Iniciando VENTA @ $${precioActual.toFixed(4)}...`
           );
         } else if (caidaExtrema) {
           await registrarLog(
             bot.id,
             'EXECUTOR',
             'WARN',
-            `VENTA BLOQUEADA ${simbolo}: pérdida ${roiPct.toFixed(2)}% supera el piso de protección (${pisoVentaPct}%).`
+            `VENTA BLOQUEADA ${simbolo}: caída ${cambioPrecioPct.toFixed(2)}% supera el piso de protección (${pisoVentaPct}%).`
           );
-        } else if (precioEntrada > 0 && roiPct <= stopLossPct) {
+        } else if (precioEntrada > 0 && cambioPrecioPct <= stopLossPct) {
           debeVender = true;
-          motivoSalida = `STOP LOSS proporcional: ${roiPct.toFixed(2)}% <= ${stopLossPct}%`;
+          motivoSalida = `STOP LOSS proporcional: caída ${cambioPrecioPct.toFixed(2)}% <= ${stopLossPct}%`;
           await registrarLog(
             bot.id,
             'EXECUTOR',
             'WARN',
-            `[${simbolo}] STOP LOSS DISPARADO (${roiPct.toFixed(2)}% <= ${stopLossPct}%). Iniciando VENTA @ $${precioActual.toFixed(4)}...`
+            `[${simbolo}] STOP LOSS DISPARADO (${cambioPrecioPct.toFixed(2)}% <= ${stopLossPct}%). Iniciando VENTA @ $${precioActual.toFixed(4)}...`
           );
         } else {
           const salida = riskManager.evaluarSalidaPosicion({
@@ -530,7 +530,7 @@ export class ExecutorService {
       }
     }
 
-    // PASO B: Diagnóstico, predicción pre-compra Pro (MTF + Régimen + OBI), sentimiento, estrategia, Gemini y compra
+    // PASO B: Diagnóstico, predicción pre-compra Pro (MTF + Régimen + OBI), sentimiento con peso real, estrategia, Gemini y compra
     const riesgo = await riskManager.puedeAbrirPosicion(bot, posicionesAbiertas.length);
     if (!riesgo.permitido) {
       if (riesgo.activarCircuitBreaker) {
@@ -585,8 +585,16 @@ export class ExecutorService {
       return;
     }
 
-    // Sentimiento macro (Fear & Greed Index con caché de 30 min)
+    // Sentimiento macro (Fear & Greed Index con caché de 30 min) y ajuste dinámico
     const sentimiento = await sentimentService.obtenerSentimientoMercado();
+    const ajusteSentimiento = sentimentService.calcularAjustePorSentimiento(sentimiento);
+
+    await registrarLog(
+      bot.id,
+      'EXECUTOR',
+      'INFO',
+      `[SENTIMIENTO ${sentimiento.origen}] ${ajusteSentimiento.motivo}`
+    );
 
     const timeframeMayor =
       bot.timeframe === '1h' || bot.timeframe === '4h' ? '4h' : '1h';
@@ -596,6 +604,7 @@ export class ExecutorService {
       bot.comisionSimuladaPct
     );
 
+    const montoPorPosicionAjustado = montoPorPosicion * ajusteSentimiento.factorCapital;
     let compraEjecutada = false;
 
     for (const mejor of candidatasLibres) {
@@ -605,7 +614,7 @@ export class ExecutorService {
         maxEdadStreamMs: velocidadMs,
       });
 
-      // PREDICCIÓN PRO (MTF + Régimen + Order Book Imbalance)
+      // PREDICCIÓN PRO (MTF + Régimen + Order Book Imbalance) con umbral ajustado por Fear & Greed
       const [velasCortas, velasMayores, libro] = await Promise.all([
         marketData.obtenerVelas(mejor.simbolo, bot.timeframe, 60, {
           useTestnet,
@@ -629,7 +638,7 @@ export class ExecutorService {
         obi: libro.obi,
         takeProfitBasePct: takeProfitPct,
         stopLossBasePct: stopLossPct,
-        probabilidadMinima: 55,
+        probabilidadMinima: ajusteSentimiento.probabilidadMinimaExigida,
       });
 
       await registrarLog(
@@ -699,7 +708,7 @@ export class ExecutorService {
           simbolo: mejor.simbolo,
           entorno,
           precioActual,
-          capitalParaSimbolo: Math.min(montoPorPosicion, maxInvertibleConComision),
+          capitalParaSimbolo: Math.min(montoPorPosicionAjustado, maxInvertibleConComision),
           soporte: decision.soporte,
           resistencia: decision.resistencia,
         });
@@ -727,7 +736,7 @@ export class ExecutorService {
           lado: 'BUY',
           montoUsdt: montoGrid,
           precioReferencia: precioActual,
-          motivoSenal: `GRID Nivel ${nivelCompra.nivel} @ $${precioActual} | ${prediccion.reglaFormada}`,
+          motivoSenal: `GRID Nivel ${nivelCompra.nivel} @ $${precioActual} | ${prediccion.reglaFormada} | F&G ${sentimiento.value}`,
         });
 
         if (compraGrid.ok) {
@@ -750,9 +759,9 @@ export class ExecutorService {
         continue;
       }
 
-      // BREAKOUT o DCA entrada inicial
+      // BREAKOUT o DCA entrada inicial (capital ajustado por Fear & Greed)
       const montoInvertir = Math.min(
-        Math.max(montoPorPosicion, minimoSeguro),
+        Math.max(montoPorPosicionAjustado, minimoSeguro),
         maxInvertibleConComision
       );
       const clientOrderId = this.buildClientOrderId(bot.id, 'BUY', mejor.simbolo);
@@ -761,7 +770,7 @@ export class ExecutorService {
         bot.id,
         'EXECUTOR',
         'INFO',
-        `Enviando COMPRA ${mejor.simbolo} (${entorno} | ${decision.estrategiaElegida}) por $${montoInvertir.toFixed(2)} @ $${precioActual} (score ${mejor.score}, prob. ${prediccion.probabilidadPct}%, OBI ${(libro.obi * 100).toFixed(1)}%, F&G ${sentimiento.value}/100 ${sentimiento.clasificacionEs}).`
+        `Enviando COMPRA ${mejor.simbolo} (${entorno} | ${decision.estrategiaElegida}) por $${montoInvertir.toFixed(2)} @ $${precioActual} (score ${mejor.score}, prob. ${prediccion.probabilidadPct}%, OBI ${(libro.obi * 100).toFixed(1)}%, F&G ${sentimiento.value}/100 ${sentimiento.clasificacionEs}, factorCap ${ajusteSentimiento.factorCapital}x).`
       );
 
       const compra = await adapter.ejecutarOrden({

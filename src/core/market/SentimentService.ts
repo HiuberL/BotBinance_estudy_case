@@ -6,6 +6,13 @@ export interface SentimientoMercado {
   origen: 'API' | 'CACHE' | 'FALLBACK';
 }
 
+export interface AjusteSentimiento {
+  probabilidadMinimaExigida: number;
+  factorCapital: number; // 0.5 = 50% del monto, 1.0 = monto normal
+  permitirNuevasCompras: boolean;
+  motivo: string;
+}
+
 interface AlternativeMeResponse {
   data?: Array<{
     value?: string;
@@ -95,29 +102,79 @@ export class SentimentService {
   }
 
   /**
+   * Da peso real al Fear & Greed Index en todo el rango (0-100):
+   * ajusta la probabilidad mínima exigida en TrendPredictor y el factor de capital.
+   */
+  calcularAjustePorSentimiento(sentimiento: SentimientoMercado): AjusteSentimiento {
+    const v = sentimiento.value;
+
+    if (v <= 20) {
+      return {
+        probabilidadMinimaExigida: 75,
+        factorCapital: 0.5,
+        permitirNuevasCompras: true,
+        motivo: `Miedo Extremo (${v}/100 - ${sentimiento.clasificacionEs}): exige prob. >= 75% y reduce capital al 50%`,
+      };
+    }
+
+    if (v <= 40) {
+      return {
+        probabilidadMinimaExigida: 65,
+        factorCapital: 0.75,
+        permitirNuevasCompras: true,
+        motivo: `Miedo (${v}/100 - ${sentimiento.clasificacionEs}): exige prob. >= 65% y reduce capital al 75%`,
+      };
+    }
+
+    if (v <= 70) {
+      return {
+        probabilidadMinimaExigida: 55,
+        factorCapital: 1.0,
+        permitirNuevasCompras: true,
+        motivo: `Entorno favorable/neutral (${v}/100 - ${sentimiento.clasificacionEs}): reglas estándar (prob. >= 55%)`,
+      };
+    }
+
+    if (v <= 84) {
+      return {
+        probabilidadMinimaExigida: 65,
+        factorCapital: 0.8,
+        permitirNuevasCompras: true,
+        motivo: `Codicia (${v}/100 - ${sentimiento.clasificacionEs}): exige prob. >= 65% y reduce capital al 80%`,
+      };
+    }
+
+    return {
+      probabilidadMinimaExigida: 75,
+      factorCapital: 0.5,
+      permitirNuevasCompras: true,
+      motivo: `Codicia Extrema (${v}/100 - ${sentimiento.clasificacionEs}): exige prob. >= 75% y reduce capital al 50%`,
+    };
+  }
+
+  /**
    * Evalúa si una compra debe permitirse según el sentimiento macro del mercado.
-   * - Miedo Extremo (<= 15): exige mayor probabilidad en TrendPredictor (>= 70%).
-   * - Codicia Extrema (>= 85): exige mayor probabilidad (>= 65%) para evitar techos.
+   * Devuelve además el factorCapital sugerido para ajustar el tamaño de la orden.
    */
   evaluarFiltroCompra(
     sentimiento: SentimientoMercado,
     probabilidadPct: number
-  ): { permitido: boolean; motivo?: string } {
-    if (sentimiento.value <= 15 && probabilidadPct < 70) {
+  ): { permitido: boolean; factorCapital: number; motivo?: string } {
+    const ajuste = this.calcularAjustePorSentimiento(sentimiento);
+
+    if (!ajuste.permitirNuevasCompras || probabilidadPct < ajuste.probabilidadMinimaExigida) {
       return {
         permitido: false,
-        motivo: `Miedo Extremo (${sentimiento.value}/100 - ${sentimiento.clasificacionEs}): exige prob. >= 70% (actual ${probabilidadPct}%)`,
+        factorCapital: ajuste.factorCapital,
+        motivo: `${ajuste.motivo} (actual ${probabilidadPct}%)`,
       };
     }
 
-    if (sentimiento.value >= 85 && probabilidadPct < 65) {
-      return {
-        permitido: false,
-        motivo: `Codicia Extrema (${sentimiento.value}/100 - ${sentimiento.clasificacionEs}): exige prob. >= 65% (actual ${probabilidadPct}%)`,
-      };
-    }
-
-    return { permitido: true };
+    return {
+      permitido: true,
+      factorCapital: ajuste.factorCapital,
+      motivo: ajuste.motivo,
+    };
   }
 }
 
