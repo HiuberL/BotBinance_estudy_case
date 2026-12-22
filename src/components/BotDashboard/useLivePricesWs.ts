@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 
-export function useLivePricesWs(activos: string[]) {
+export function useLivePricesWs(activos: string[], isPaper = true) {
   const [preciosWs, setPreciosWs] = useState<Record<string, number>>({});
 
   const simbolosKey = Array.from(
@@ -27,9 +27,11 @@ export function useLivePricesWs(activos: string[]) {
       .map((s) => `${s.toLowerCase()}@miniTicker`)
       .join('/');
 
-    const ws = new WebSocket(
-      `wss://data-stream.binance.vision/stream?streams=${streams}`
-    );
+    const wsBase = isPaper
+      ? 'wss://stream.testnet.binance.vision'
+      : 'wss://data-stream.binance.vision';
+
+    const ws = new WebSocket(`${wsBase}/stream?streams=${streams}`);
 
     ws.onmessage = (event) => {
       try {
@@ -50,7 +52,7 @@ export function useLivePricesWs(activos: string[]) {
     };
 
     return () => ws.close();
-  }, [simbolosKey]);
+  }, [simbolosKey, isPaper]);
 
   return preciosWs;
 }
