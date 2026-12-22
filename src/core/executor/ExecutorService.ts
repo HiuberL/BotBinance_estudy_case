@@ -100,8 +100,33 @@ export class ExecutorService {
   }
 
   /**
+   * Obtiene el último motivo registrado en BD que disparó el CIRCUIT_BREAKER.
+   */
+  private async obtenerUltimoMotivoCircuitBreaker(botId: string): Promise<string> {
+    try {
+      const log = await prisma.botLog.findFirst({
+        where: {
+          bot_id: botId,
+          nivel: 'WARN',
+          OR: [
+            { mensaje: { contains: 'CIRCUIT_BREAKER' } },
+            { mensaje: { contains: 'Compra no permitida' } },
+            { mensaje: { contains: 'pérdida diaria' } },
+            { mensaje: { contains: 'BTC' } },
+          ],
+        },
+        orderBy: { creado_en: 'desc' },
+      });
+
+      return log?.mensaje ?? 'Sin detalle previo registrado en logs.';
+    } catch {
+      return 'No se pudo consultar el motivo previo en botLog.';
+    }
+  }
+
+  /**
    * Monitor en tiempo real (Event-Driven): reacciona al instante a cada tick del WebSocket
-   * sin esperar al worker_heartbeat_ms.
+   * y valida el precio real antes de disparar Take Profit o Stop Loss.
    */
   iniciarMonitorTiempoReal(botId: string): void {
     if (this.unsubscribePrecio) {
@@ -109,7 +134,7 @@ export class ExecutorService {
       this.unsubscribePrecio = null;
     }
 
-    this.unsubscribePrecio = marketData.onPrecio(async (simbolo, precioActual) => {
+    this.unsubscribePrecio = marketData.onPrecio(async (simbolo, precioWs) => {
       if (this.enProcesoVenta.has(simbolo)) return;
 
       try {
@@ -118,6 +143,8 @@ export class ExecutorService {
 
         const activo = simbolo.replace(/USDT$/, '').toUpperCase();
         const entorno = this.resolverEntornoPorModo(config.modo);
+        const useTestnet = this.resolverUseTestnetPorModo(config.modo);
+
         const pos = await prisma.botPortafolioVirtual.findFirst({
           where: { bot_id: botId, activo, entorno, saldo_disponible: { gt: 0 } },
         });
@@ -127,31 +154,59 @@ export class ExecutorService {
         if (precioEntrada <= 0) return;
 
         const cantidad = Number(pos.saldo_disponible);
-        if (cantidad * precioActual < VALOR_MINIMO_POSICION_USD) return;
+        if (cantidad * precioWs < VALOR_MINIMO_POSICION_USD) return;
 
-        const cambioPrecioPct = ((precioActual - precioEntrada) / precioEntrada) * 100;
+        const cambioWsPct = ((precioWs - precioEntrada) / precioEntrada) * 100;
         const takeProfitPct = Number(config.take_profit_pct ?? 5);
         const stopLossPct = Number(config.stop_loss_pct ?? -3);
         const pisoVentaPct = Number(config.piso_venta_pct ?? -15);
+        const comisionIdaVueltaPct = Number(config.comision_simulada_p ?? 0.1) * 2;
 
-        const esTP = cambioPrecioPct >= takeProfitPct;
-        const esSL = cambioPrecioPct <= stopLossPct && cambioPrecioPct >= pisoVentaPct;
+        // Exige que la subida cubra también las comisiones de compra + venta
+        const tpEfectivoPct = takeProfitPct + comisionIdaVueltaPct;
+
+        const esTP = cambioWsPct >= tpEfectivoPct;
+        const esSL = cambioWsPct <= stopLossPct && cambioWsPct >= pisoVentaPct;
 
         if (!esTP && !esSL) return;
 
         this.enProcesoVenta.add(simbolo);
         try {
+          // Doble confirmación: evita vender por un mechazo/tick aislado del WebSocket
+          const precioConfirmado = await marketData.obtenerPrecioActual(simbolo, {
+            useTestnet,
+            ttlMs: 0,
+            maxEdadStreamMs: 0,
+          });
+
+          const cambioConfirmadoPct =
+            ((precioConfirmado - precioEntrada) / precioEntrada) * 100;
+
+          if (esTP && cambioConfirmadoPct < tpEfectivoPct) {
+            await registrarLog(
+              botId,
+              'EXECUTOR',
+              'INFO',
+              `[${simbolo}] TP WS descartado (spike): WS +${cambioWsPct.toFixed(2)}% vs real +${cambioConfirmadoPct.toFixed(2)}% (meta +${tpEfectivoPct.toFixed(2)}%).`
+            );
+            return;
+          }
+
+          if (esSL && (cambioConfirmadoPct > stopLossPct || cambioConfirmadoPct < pisoVentaPct)) {
+            return;
+          }
+
           const bot = this.mapConfigToContext(config);
           const adapter = this.getAdapter(bot);
           const motivo = esTP
-            ? `TAKE PROFIT WS (subida): +${cambioPrecioPct.toFixed(2)}% >= +${takeProfitPct}%`
-            : `STOP LOSS WS (caída): ${cambioPrecioPct.toFixed(2)}% <= ${stopLossPct}%`;
+            ? `TAKE PROFIT WS (subida): +${cambioConfirmadoPct.toFixed(2)}% >= +${tpEfectivoPct.toFixed(2)}%`
+            : `STOP LOSS WS (caída): ${cambioConfirmadoPct.toFixed(2)}% <= ${stopLossPct}%`;
 
           await registrarLog(
             botId,
             'EXECUTOR',
             esTP ? 'INFO' : 'WARN',
-            `[${simbolo}] ${motivo}. Vendiendo al instante @ $${precioActual.toFixed(4)}...`
+            `[${simbolo}] ${motivo}. Vendiendo @ ref $${precioConfirmado.toFixed(4)}...`
           );
 
           const res = await adapter.ejecutarOrden({
@@ -160,7 +215,7 @@ export class ExecutorService {
             simbolo,
             lado: 'SELL',
             cantidad,
-            precioReferencia: precioActual,
+            precioReferencia: precioConfirmado,
             motivoSenal: motivo,
           });
 
@@ -230,7 +285,7 @@ export class ExecutorService {
         bot.id,
         'RECOVERY',
         'WARN',
-        `${cb.motivo}. Activando CIRCUIT_BREAKER.`
+        `CIRCUIT_BREAKER activado al arrancar: ${cb.motivo}`
       );
       await prisma.botConfig.update({
         where: { id: bot.id },
@@ -285,12 +340,22 @@ export class ExecutorService {
     });
 
     if (bot.estado !== 'ACTIVO') {
-      await registrarLog(
-        bot.id,
-        'EXECUTOR',
-        'INFO',
-        `Ciclo omitido: bot en estado ${bot.estado} (modo ${bot.modo}, entorno ${entorno}).`
-      );
+      if (bot.estado === 'CIRCUIT_BREAKER') {
+        const motivoCB = await this.obtenerUltimoMotivoCircuitBreaker(bot.id);
+        await registrarLog(
+          bot.id,
+          'EXECUTOR',
+          'WARN',
+          `Ciclo omitido: bot en estado CIRCUIT_BREAKER (modo ${bot.modo}, entorno ${entorno}). Motivo: ${motivoCB}`
+        );
+      } else {
+        await registrarLog(
+          bot.id,
+          'EXECUTOR',
+          'INFO',
+          `Ciclo omitido: bot en estado ${bot.estado} (modo ${bot.modo}, entorno ${entorno}).`
+        );
+      }
       return;
     }
 
@@ -534,17 +599,24 @@ export class ExecutorService {
     const riesgo = await riskManager.puedeAbrirPosicion(bot, posicionesAbiertas.length);
     if (!riesgo.permitido) {
       if (riesgo.activarCircuitBreaker) {
+        await registrarLog(
+          bot.id,
+          'EXECUTOR',
+          'WARN',
+          `CIRCUIT_BREAKER activado (${entorno}): ${riesgo.motivo} | Posiciones abiertas: ${posicionesAbiertas.length}/${bot.maxPosiciones}.`
+        );
         await prisma.botConfig.update({
           where: { id: bot.id },
           data: { estado: 'CIRCUIT_BREAKER' },
         });
+      } else {
+        await registrarLog(
+          bot.id,
+          'EXECUTOR',
+          'WARN',
+          `Compra no permitida (${entorno}): ${riesgo.motivo} | Posiciones abiertas: ${posicionesAbiertas.length}/${bot.maxPosiciones}.`
+        );
       }
-      await registrarLog(
-        bot.id,
-        'EXECUTOR',
-        'WARN',
-        `Compra no permitida (${entorno}): ${riesgo.motivo} | Posiciones abiertas: ${posicionesAbiertas.length}/${bot.maxPosiciones}.`
-      );
       return;
     }
 
