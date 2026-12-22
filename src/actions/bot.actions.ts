@@ -115,9 +115,9 @@ function resolverEntornoPorModo(modo: ModoTrading): EntornoPortafolio {
   return modo === 'LIVE' ? 'MAINNET' : 'PAPER';
 }
 
-function resolverUsarTestnetPorModo(modo: ModoTrading): boolean {
-  // PAPER usa Testnet; LIVE usa Mainnet (false)
-  return modo === 'PAPER';
+function resolverUsarTestnetPorModo(_modo: ModoTrading): boolean {
+  // Tanto PAPER como LIVE usan precios reales de Mainnet (false)
+  return false;
 }
 
 function invalidarCachesDashboard(): void {
@@ -127,10 +127,7 @@ function invalidarCachesDashboard(): void {
   marketData.limpiarCaches();
 }
 
-function resolverBaseUrlPrecio(usarTestnet: boolean): string {
-  if (usarTestnet) {
-    return ENV.BINANCE_TESTNET_API_URL;
-  }
+function resolverBaseUrlPrecio(_usarTestnet: boolean): string {
   return ENV.BINANCE_VISION_API_URL || ENV.BINANCE_LIVE_API_URL;
 }
 
@@ -148,7 +145,7 @@ async function obtenerPreciosVivosBinance(
   await Promise.all(
     activos.map(async (activo) => {
       const symBase = activo.toUpperCase();
-      const cacheKey = `${usarTestnet ? 'TESTNET' : 'MAINNET'}:${symBase}`;
+      const cacheKey = `MAINNET:${symBase}`;
       const cached = cachePreciosDashboard.get(cacheKey);
 
       if (cached && ahora - cached.actualizadoEn <= ttlMs) {
@@ -588,11 +585,12 @@ export async function reiniciarWorkerConNuevoModo(
     where: { id: botId },
     data: {
       modo: modoPrisma,
-      binance_testnet: modoPrisma === 'PAPER',
+      binance_testnet: false,
       reinicio_solicitado_en: new Date(),
     },
   });
 
+  invalidarCachesDashboard();
   revalidatePath('/');
 }
 

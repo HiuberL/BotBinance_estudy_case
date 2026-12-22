@@ -3,7 +3,6 @@ import { SnapshotMercado, Timeframe, VelaOHLCV } from '../types';
 
 const BINANCE_VISION_URL = ENV.BINANCE_VISION_API_URL;
 const BINANCE_WS_URL = ENV.BINANCE_WS_URL;
-const BINANCE_TESTNET_WS_URL = ENV.BINANCE_TESTNET_WS_URL;
 
 // Respaldo si falla la consulta dinámica a Binance
 export const UNIVERSO_BASE_USDT = [
@@ -81,12 +80,12 @@ export class MarketDataService {
   private maxEdadStreamMs = Math.max(1000, ENV.WORKER_HEARTBEAT_MS || 15_000);
   private defaultTtlMs = Math.max(1000, ENV.WORKER_HEARTBEAT_MS || 20_000);
 
-  private getStreamBaseUrl(useTestnet: boolean): string {
+  private getStreamBaseUrl(_useTestnet: boolean): string {
     return BINANCE_WS_URL;
   }
 
-  private getRestBaseUrl(useTestnet: boolean): string {
-    return (BINANCE_VISION_URL).replace(/\/+$/, '');
+  private getRestBaseUrl(_useTestnet: boolean): string {
+    return BINANCE_VISION_URL.replace(/\/+$/, '');
   }
 
   /**
@@ -135,9 +134,9 @@ export class MarketDataService {
   }
 
   /**
-   * Reinicia el stream con el modo especificado (TESTNET o LIVE)
+   * Reinicia el stream (siempre sobre MAINNET)
    */
-  reiniciarStream(modo: 'TESTNET' | 'LIVE'): void {
+  reiniciarStream(_modo: 'TESTNET' | 'LIVE'): void {
     this.closedByUser = false;
     this.useTestnetStream = false;
     this.conectarStream();
@@ -158,17 +157,15 @@ export class MarketDataService {
   }
 
   /**
-   * Suscribe símbolos al stream WebSocket de precios en tiempo real
-   * (soporta tanto ambiente real como Testnet).
+   * Suscribe símbolos al stream WebSocket de precios en tiempo real (siempre MAINNET).
    */
-  suscribirPrecios(simbolos: string[], useTestnet = this.useTestnetStream): void {
+  suscribirPrecios(simbolos: string[], _useTestnet = false): void {
     const limpios = simbolos
       .map((s) => s.trim().toUpperCase())
       .filter((s) => s.length > 0);
 
     if (limpios.length === 0) return;
 
-    const cambioModo = useTestnet !== this.useTestnetStream;
     this.useTestnetStream = false;
 
     let huboNuevo = false;
@@ -179,7 +176,7 @@ export class MarketDataService {
       }
     }
 
-    if (huboNuevo || cambioModo || !this.ws || this.ws.readyState === WebSocket.CLOSED) {
+    if (huboNuevo || !this.ws || this.ws.readyState === WebSocket.CLOSED) {
       this.conectarStream();
     }
   }
@@ -206,7 +203,7 @@ export class MarketDataService {
       .map((sym) => `${sym.toLowerCase()}@miniTicker`)
       .join('/');
 
-    const baseUrl = this.getStreamBaseUrl(this.useTestnetStream).replace(/\/ws\/?$/, '');
+    const baseUrl = this.getStreamBaseUrl(false).replace(/\/ws\/?$/, '');
     const url = `${baseUrl}/stream?streams=${streams}`;
 
     const socket = new WebSocket(url);
@@ -269,10 +266,10 @@ export class MarketDataService {
     options?: { useTestnet?: boolean; limit?: number; ttlMs?: number }
   ): Promise<{ obi: number; bidVol: number; askVol: number }> {
     const cleanSymbol = simbolo.trim().toUpperCase();
-    const useTestnet = options?.useTestnet ?? this.useTestnetStream;
+    const useTestnet = false;
     const limit = options?.limit ?? 20;
     const ttlMs = options?.ttlMs ?? 10_000;
-    const cacheKey = `${useTestnet ? 'TESTNET' : 'VISION'}:${cleanSymbol}:${limit}`;
+    const cacheKey = `VISION:${cleanSymbol}:${limit}`;
     const ahora = Date.now();
 
     const cached = this.obiCache.get(cacheKey);
@@ -322,7 +319,7 @@ export class MarketDataService {
 
   /**
    * Obtiene el precio actual priorizando el stream en memoria dentro de la frescura configurada;
-   * si supera ese umbral o no hay dato, usa caché REST o consulta el endpoint REST correspondiente.
+   * si supera ese umbral o no hay dato, usa caché REST o consulta el endpoint REST de MAINNET.
    */
   async obtenerPrecioActual(
     simbolo: string,
@@ -331,7 +328,7 @@ export class MarketDataService {
     const cleanSymbol = simbolo.trim().toUpperCase();
     const ttlMs = options?.ttlMs ?? this.defaultTtlMs;
     const maxEdadStream = options?.maxEdadStreamMs ?? this.maxEdadStreamMs;
-    const useTestnet = options?.useTestnet ?? this.useTestnetStream;
+    const useTestnet = false;
 
     this.suscribirPrecios([cleanSymbol], useTestnet);
 
@@ -380,7 +377,7 @@ export class MarketDataService {
   }
 
   /**
-   * Obtiene velas históricas OHLCV desde Binance con TTL configurable para reducir weight
+   * Obtiene velas históricas OHLCV desde Binance MAINNET con TTL configurable para reducir weight
    */
   async obtenerVelas(
     simbolo: string,
@@ -389,9 +386,9 @@ export class MarketDataService {
     options?: { useTestnet?: boolean; ttlMs?: number }
   ): Promise<VelaOHLCV[]> {
     const cleanSymbol = simbolo.trim().toUpperCase();
-    const useTestnet = options?.useTestnet ?? this.useTestnetStream;
+    const useTestnet = false;
     const ttlMs = options?.ttlMs ?? this.defaultTtlMs;
-    const cacheKey = `${useTestnet ? 'TESTNET' : 'VISION'}:${cleanSymbol}:${interval}:${limit}`;
+    const cacheKey = `VISION:${cleanSymbol}:${interval}:${limit}`;
     const ahora = Date.now();
 
     const cached = this.velasCache.get(cacheKey);
@@ -440,10 +437,11 @@ export class MarketDataService {
   async obtenerTopParesDinamicos(
     limite = 25,
     ttlMs = this.defaultTtlMs,
-    useTestnet = this.useTestnetStream,
+    _useTestnet = false,
     minQuoteVolume = ENV.SCANNER_MIN_VOLUMEN_24H_USD
   ): Promise<string[]> {
-    const cacheKey = `${useTestnet ? 'TESTNET' : 'VISION'}:${minQuoteVolume}`;
+    const useTestnet = false;
+    const cacheKey = `VISION:${minQuoteVolume}`;
     const ahora = Date.now();
     const cached = this.topParesCache.get(cacheKey);
 
@@ -515,18 +513,18 @@ export class MarketDataService {
 
   /**
    * Obtiene snapshot completo en vivo (precio, spread, volumen 24h y cambio 24h)
-   * soportando Testnet o visión/mercado según corresponda y con TTL configurable.
+   * siempre desde Binance MAINNET con TTL configurable.
    */
   async obtenerSnapshotsMercado(
     simbolos: string[] = UNIVERSO_BASE_USDT,
     options?: { useTestnet?: boolean; ttlMs?: number }
   ): Promise<SnapshotMercado[]> {
-    const useTestnet = options?.useTestnet ?? this.useTestnetStream;
+    const useTestnet = false;
     const ttlMs = options?.ttlMs ?? this.defaultTtlMs;
     const unicos = Array.from(new Set(simbolos.map((s) => s.trim().toUpperCase()).filter(Boolean)));
     if (unicos.length === 0) return [];
 
-    const cacheKey = `${useTestnet ? 'TESTNET' : 'VISION'}:${unicos.slice().sort().join(',')}`;
+    const cacheKey = `VISION:${unicos.slice().sort().join(',')}`;
     const ahora = Date.now();
 
     const cached = this.snapshotsCache.get(cacheKey);
