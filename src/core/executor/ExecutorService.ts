@@ -28,6 +28,7 @@ const VALOR_MINIMO_POSICION_USD = 5;
 
 export class ExecutorService {
   private enProcesoVenta = new Set<string>();
+  private esperandoPullbackDesde = new Map<string, number>();
   private unsubscribePrecio: (() => void) | null = null;
 
   private getAdapter(bot: ContextoBot): TradingAdapter {
@@ -788,6 +789,7 @@ export class ExecutorService {
       );
 
       if (!prediccion.permitirCompra) {
+        this.esperandoPullbackDesde.delete(mejor.simbolo);
         continue; // Pasa a la siguiente candidata libre
       }
 
@@ -798,6 +800,7 @@ export class ExecutorService {
       );
 
       if (!filtroSentimiento.permitido) {
+        this.esperandoPullbackDesde.delete(mejor.simbolo);
         await registrarLog(
           bot.id,
           'EXECUTOR',
@@ -807,19 +810,42 @@ export class ExecutorService {
         continue; // Pasa a la siguiente candidata libre
       }
 
-      // Esperar el pullback si el TrendPredictor sugiere un mejor precio de entrada (con 0.3% de tolerancia)
+      // Esperar el pullback si el TrendPredictor sugiere un mejor precio de entrada (con 0.3% de tolerancia y timeout de 3 min)
       const toleranciaEntrada = 1.003;
+      const TIMEOUT_PULLBACK_MS = 3 * 60 * 1000;
+      const ahoraMs = Date.now();
+
       if (
         prediccion.esperarPullback &&
         precioActual > prediccion.entradaSugerida * toleranciaEntrada
       ) {
-        await registrarLog(
-          bot.id,
-          'EXECUTOR',
-          'INFO',
-          `[${mejor.simbolo}] Esperando mejor precio de entrada: actual $${precioActual.toFixed(4)} > objetivo $${(prediccion.entradaSugerida * toleranciaEntrada).toFixed(4)}`
-        );
-        continue; // Pasa a la siguiente candidata libre
+        const inicioEspera = this.esperandoPullbackDesde.get(mejor.simbolo) ?? ahoraMs;
+        if (!this.esperandoPullbackDesde.has(mejor.simbolo)) {
+          this.esperandoPullbackDesde.set(mejor.simbolo, inicioEspera);
+        }
+
+        const tiempoEsperadoMs = ahoraMs - inicioEspera;
+        const altaConviccion = prediccion.probabilidadPct >= 80 && libro.obi >= 0.1;
+
+        if (tiempoEsperadoMs >= TIMEOUT_PULLBACK_MS && altaConviccion) {
+          await registrarLog(
+            bot.id,
+            'EXECUTOR',
+            'INFO',
+            `[${mejor.simbolo}] Timeout pullback (${Math.round(tiempoEsperadoMs / 1000)}s) con alta convicción (${prediccion.probabilidadPct}%, OBI ${(libro.obi * 100).toFixed(1)}%). Entrando @ $${precioActual.toFixed(4)}`
+          );
+          this.esperandoPullbackDesde.delete(mejor.simbolo);
+        } else {
+          await registrarLog(
+            bot.id,
+            'EXECUTOR',
+            'INFO',
+            `[${mejor.simbolo}] Esperando mejor precio de entrada (${Math.round(tiempoEsperadoMs / 1000)}s/${TIMEOUT_PULLBACK_MS / 1000}s): actual $${precioActual.toFixed(4)} > objetivo $${(prediccion.entradaSugerida * toleranciaEntrada).toFixed(4)}`
+          );
+          continue; // Pasa a la siguiente candidata libre
+        }
+      } else {
+        this.esperandoPullbackDesde.delete(mejor.simbolo);
       }
 
       // El StrategyRouter elige la mejor estrategia para esta moneda
@@ -894,6 +920,7 @@ export class ExecutorService {
         });
 
         if (compraGrid.ok) {
+          this.esperandoPullbackDesde.delete(mejor.simbolo);
           await prisma.botGridNivel.update({
             where: { id: nivelCompra.id },
             data: {
@@ -938,6 +965,7 @@ export class ExecutorService {
       });
 
       if (compra.ok) {
+        this.esperandoPullbackDesde.delete(mejor.simbolo);
         await prisma.botWatchlist.updateMany({
           where: {
             OR: [{ id: mejor.id }, { simbolo: mejor.simbolo }],
