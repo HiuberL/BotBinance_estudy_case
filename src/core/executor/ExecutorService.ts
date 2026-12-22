@@ -102,17 +102,20 @@ export class ExecutorService {
   /**
    * Obtiene el último motivo registrado en BD que disparó el CIRCUIT_BREAKER.
    */
-  private async obtenerUltimoMotivoCircuitBreaker(botId: string): Promise<string> {
+    private async obtenerUltimoMotivoCircuitBreaker(botId: string): Promise<string> {
     try {
       const log = await prisma.botLog.findFirst({
         where: {
           bot_id: botId,
           nivel: 'WARN',
+          NOT: {
+            mensaje: { startsWith: 'Ciclo omitido:' },
+          },
           OR: [
-            { mensaje: { contains: 'CIRCUIT_BREAKER' } },
+            { mensaje: { contains: 'CIRCUIT_BREAKER activado' } },
             { mensaje: { contains: 'Compra no permitida' } },
             { mensaje: { contains: 'pérdida diaria' } },
-            { mensaje: { contains: 'BTC' } },
+            { mensaje: { contains: 'Circuit Breaker:' } },
           ],
         },
         orderBy: { creado_en: 'desc' },
@@ -123,7 +126,6 @@ export class ExecutorService {
       return 'No se pudo consultar el motivo previo en botLog.';
     }
   }
-
   /**
    * Monitor en tiempo real (Event-Driven): reacciona al instante a cada tick del WebSocket
    * y valida el precio real antes de disparar Take Profit o Stop Loss.
@@ -239,6 +241,55 @@ export class ExecutorService {
     });
   }
 
+  /**
+   * Intenta reactivar el bot automáticamente si ya pasó el cooldown
+   * y el mercado (BTC) ya no está en condición de CIRCUIT_BREAKER.
+   */
+  private async intentarAutoRecuperarCircuitBreaker(bot: ContextoBot): Promise<boolean> {
+    const COOLDOWN_MS = 30 * 60 * 1000; // 30 minutos de espera mínima
+
+    const ultimoEvento = await prisma.botLog.findFirst({
+      where: {
+        bot_id: bot.id,
+        nivel: 'WARN',
+        NOT: {
+          mensaje: { startsWith: 'Ciclo omitido:' },
+        },
+        OR: [
+          { mensaje: { contains: 'CIRCUIT_BREAKER activado' } },
+          { mensaje: { contains: 'Circuit Breaker:' } },
+        ],
+      },
+      orderBy: { creado_en: 'desc' },
+    });
+
+    if (ultimoEvento) {
+      const tiempoTranscurridoMs = Date.now() - ultimoEvento.creado_en.getTime();
+      if (tiempoTranscurridoMs < COOLDOWN_MS) {
+        return false; // Aún no cumple el cooldown
+      }
+    }
+
+    const cb = await riskManager.verificarCircuitBreakerBTC(bot);
+    if (!cb.permitido) {
+      return false; // BTC sigue en condición de riesgo
+    }
+
+    await prisma.botConfig.update({
+      where: { id: bot.id },
+      data: { estado: 'ACTIVO' },
+    });
+
+    await registrarLog(
+      bot.id,
+      'RECOVERY',
+      'SUCCESS',
+      `CIRCUIT_BREAKER recuperado automáticamente: condiciones de BTC normalizadas.`
+    );
+
+    return true;
+  }
+
   async reconciliarAlArrancar(botId: string): Promise<void> {
     const config = await prisma.botConfig.findUnique({ where: { id: botId } });
     if (!config) return;
@@ -341,13 +392,19 @@ export class ExecutorService {
 
     if (bot.estado !== 'ACTIVO') {
       if (bot.estado === 'CIRCUIT_BREAKER') {
-        const motivoCB = await this.obtenerUltimoMotivoCircuitBreaker(bot.id);
-        await registrarLog(
-          bot.id,
-          'EXECUTOR',
-          'WARN',
-          `Ciclo omitido: bot en estado CIRCUIT_BREAKER (modo ${bot.modo}, entorno ${entorno}). Motivo: ${motivoCB}`
-        );
+        const recuperado = await this.intentarAutoRecuperarCircuitBreaker(bot);
+        if (recuperado) {
+          bot.estado = 'ACTIVO'; // Continúa el ciclo normal inmediatamente
+        } else {
+          const motivoCB = await this.obtenerUltimoMotivoCircuitBreaker(bot.id);
+          await registrarLog(
+            bot.id,
+            'EXECUTOR',
+            'WARN',
+            `Ciclo omitido: bot en estado CIRCUIT_BREAKER (modo ${bot.modo}, entorno ${entorno}). Motivo: ${motivoCB}`
+          );
+          return;
+        }
       } else {
         await registrarLog(
           bot.id,
@@ -355,8 +412,8 @@ export class ExecutorService {
           'INFO',
           `Ciclo omitido: bot en estado ${bot.estado} (modo ${bot.modo}, entorno ${entorno}).`
         );
+        return;
       }
-      return;
     }
 
     const takeProfitPct = Number(config.take_profit_pct ?? 5);
