@@ -75,18 +75,18 @@ export class MarketDataService {
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
-  private useTestnetStream = Boolean(ENV.BINANCE_TESTNET_ENABLED);
+  private useTestnetStream = false;
 
   // Externalizado: frescura máxima del stream y TTL base por defecto
   private maxEdadStreamMs = Math.max(1000, ENV.WORKER_HEARTBEAT_MS || 15_000);
   private defaultTtlMs = Math.max(1000, ENV.WORKER_HEARTBEAT_MS || 20_000);
 
   private getStreamBaseUrl(useTestnet: boolean): string {
-    return useTestnet ? BINANCE_TESTNET_WS_URL : BINANCE_WS_URL;
+    return BINANCE_WS_URL;
   }
 
   private getRestBaseUrl(useTestnet: boolean): string {
-    return (useTestnet ? ENV.BINANCE_TESTNET_API_URL : BINANCE_VISION_URL).replace(/\/+$/, '');
+    return (BINANCE_VISION_URL).replace(/\/+$/, '');
   }
 
   /**
@@ -139,7 +139,7 @@ export class MarketDataService {
    */
   reiniciarStream(modo: 'TESTNET' | 'LIVE'): void {
     this.closedByUser = false;
-    this.useTestnetStream = modo === 'TESTNET';
+    this.useTestnetStream = false;
     this.conectarStream();
   }
 
@@ -169,7 +169,7 @@ export class MarketDataService {
     if (limpios.length === 0) return;
 
     const cambioModo = useTestnet !== this.useTestnetStream;
-    this.useTestnetStream = useTestnet;
+    this.useTestnetStream = false;
 
     let huboNuevo = false;
     for (const sym of limpios) {

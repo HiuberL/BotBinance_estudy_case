@@ -35,7 +35,7 @@ export class ExecutorService {
   }
 
   private resolverUseTestnetPorModo(modo: ContextoBot['modo']): boolean {
-    return modo === 'PAPER';
+    return false;
   }
 
   private resolverEntornoPorModo(modo: ContextoBot['modo']): 'PAPER' | 'MAINNET' {
@@ -358,7 +358,7 @@ export class ExecutorService {
     if (!config) return;
 
     const modoEfectivo = nuevoModo === 'LIVE' ? 'LIVE' : 'TESTNET';
-    marketData.reiniciarStream(modoEfectivo);
+    marketData.reiniciarStream('LIVE');
     if (modoEfectivo === 'LIVE') {
       liveAdapter.reiniciarExchange('LIVE');
     }

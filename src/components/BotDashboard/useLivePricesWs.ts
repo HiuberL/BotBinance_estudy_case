@@ -1,5 +1,6 @@
 'use client';
 
+import { ENV } from '@/core/config/env';
 import { useEffect, useState } from 'react';
 
 export function useLivePricesWs(activos: string[], isPaper = true) {
@@ -27,9 +28,7 @@ export function useLivePricesWs(activos: string[], isPaper = true) {
       .map((s) => `${s.toLowerCase()}@miniTicker`)
       .join('/');
 
-    const wsBase = isPaper
-      ? 'wss://stream.testnet.binance.vision'
-      : 'wss://data-stream.binance.vision';
+    const wsBase = ENV.BINANCE_WS_URL;
 
     const ws = new WebSocket(`${wsBase}/stream?streams=${streams}`);
 
